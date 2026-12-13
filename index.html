@@ -120,16 +120,45 @@
     // GITHUB PAGES FIREBASE & GOOGLE SHEETS CLOUD CONFIGURATION
     // ============================================================================
     // GOOGLE SHEETS LIVE DATABASE URL:
-    // Paste your deployed Google Apps Script Web App URL here (or paste it directly
-    // inside Footer -> Admin Login -> Google OAuth & Sheets) to permanently link
-    // this GitHub Pages site to your multi-tab CCISD Google Sheet.
-    const DEFAULT_GOOGLE_SHEETS_WEBAPP_URL = "https://script.google.com/macros/s/AKfycbwhk1IszK7xVPrihonTDkxgrI_6VJNgjDgm10h_qP0aa6kHngSTSsuekQx4yqd30oMoYQ/exec";
+    // Permanently linked to your CCISD Master Google Sheet Web App deployment.
+    const DEFAULT_GOOGLE_SHEETS_WEBAPP_URL =
+      "https://script.google.com/macros/s/AKfycbwhk1IszK7xVPrihonTDkxgrI_6VJNgjDgm10h_qP0aa6kHngSTSsuekQx4yqd30oMoYQ/exec";
 
     // GOOGLE OAUTH 2.0 WEB CLIENT ID (DIRECT NATIVE GOOGLE LOGIN — NO FIREBASE NEEDED):
-    // Paste your Google OAuth 2.0 Web Client ID ("xxxx.apps.googleusercontent.com")
-    // here OR paste it inside Footer -> Admin Login -> Google OAuth & Sheets (which
-    // automatically saves it to your Master Google Sheet for all visitors).
-    const DEFAULT_GOOGLE_OAUTH_CLIENT_ID = "508670118465-m1tl3g4mv5uoms3hgmpc2oliakfo3a10.apps.googleusercontent.com";
+    // Permanently linked to your CCISD Google Cloud OAuth 2.0 Web Client ID.
+    const DEFAULT_GOOGLE_OAUTH_CLIENT_ID =
+      "508670118465-m1tl3g4mv5uoms3hgmpc2oliakfo3a10.apps.googleusercontent.com";
+
+    // PRIMARY CCISD ADMINISTRATOR GOOGLE ACCOUNT(S):
+    // Always guaranteed Admin Console privileges even across Master Sheet syncs.
+    const PRIMARY_ADMIN_EMAILS = ['dsim@copperisd.org'];
+
+    function ensurePrimaryAdminUsers(userList = []) {
+      const next = userList.map((u) =>
+        PRIMARY_ADMIN_EMAILS.includes((u.email || '').trim().toLowerCase())
+          ? { ...u, role: 'admin', status: 'confirmed' }
+          : u
+      );
+      PRIMARY_ADMIN_EMAILS.forEach((adminEmail) => {
+        if (!next.some((u) => (u.email || '').trim().toLowerCase() === adminEmail)) {
+          next.unshift({
+            id: 'usr-admin-dsim',
+            name: 'CCISD Conference Admin',
+            email: adminEmail,
+            role: 'admin',
+            district: 'Copper Country ISD',
+            authProvider: 'google.com',
+            googleUid: 'google-ccisd-primary-admin',
+            photoURL: '',
+            googleVerified: true,
+            status: 'confirmed',
+            registeredAt: new Date().toISOString(),
+            customResponses: { jobRole: 'Building / District Administrator', dietary: 'None' }
+          });
+        }
+      });
+      return next;
+    }
 
     // OPTIONAL FOR LIVE MULTI-DEVICE CLOUD SYNC & GOOGLE OAUTH ON GITHUB PAGES:
     // Paste your Firebase Web App config object below (from Firebase Console ->
@@ -204,7 +233,7 @@
       showAgendaPreview: true,
       showFloorPlanPublic: true,
       showEventGuidePublic: true,
-      googleOAuthClientId: '',
+      googleOAuthClientId: DEFAULT_GOOGLE_OAUTH_CLIENT_ID,
       strictGoogleOAuthOnly: false,
       allowedGoogleDomains: ''
     };
@@ -355,7 +384,7 @@
       {
         id: 'usr-admin-1',
         name: 'CCISD Conference Admin',
-        email: 'admin@ccisd.net',
+        email: 'dsim@copperisd.org',
         role: 'admin',
         district: 'Copper Country ISD',
         authProvider: 'google.com',
@@ -1227,7 +1256,7 @@
               if (data.sessionTracks) setSessionTracks(data.sessionTracks);
               if (data.formFields) setFormFields(data.formFields);
               if (data.sessions) setSessions(data.sessions);
-              if (data.users) setUsers(data.users);
+              if (data.users) setUsers(ensurePrimaryAdminUsers(data.users));
               if (data.rsvps) setRsvps(data.rsvps);
               if (data.checkins) setCheckins(data.checkins);
               if (data.announcements) setAnnouncements(data.announcements);
@@ -1403,11 +1432,17 @@
             if (data.state && typeof data.state === 'object') {
               isRemoteUpdateRef.current = true;
               const s = data.state;
-              if (s.branding) setBranding(s.branding);
+              if (s.branding) {
+                setBranding({
+                  ...s.branding,
+                  googleOAuthClientId:
+                    s.branding.googleOAuthClientId || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
+                });
+              }
               if (s.sessionTracks) setSessionTracks(s.sessionTracks);
               if (s.formFields) setFormFields(s.formFields);
               if (s.sessions) setSessions(s.sessions);
-              if (s.users) setUsers(s.users);
+              if (s.users) setUsers(ensurePrimaryAdminUsers(s.users));
               if (s.rsvps) setRsvps(s.rsvps);
               if (s.checkins) setCheckins(s.checkins);
               if (s.announcements) setAnnouncements(s.announcements);
@@ -1589,14 +1624,23 @@
           photoURL: googleProfile.photoURL || ''
         };
 
+        const isPrimaryAdmin = PRIMARY_ADMIN_EMAILS.includes(cleanEmail);
         const existingUser = users.find((u) => u.email.toLowerCase() === cleanEmail);
 
         if (existingUser) {
+          const resolvedRole = isPrimaryAdmin ? 'admin' : existingUser.role;
+          const resolvedName =
+            existingUser.name === 'CCISD Conference Admin' && googleProfile.displayName
+              ? googleProfile.displayName.trim()
+              : existingUser.name;
+
           setUsers((prev) =>
             prev.map((u) =>
               u.id === existingUser.id
                 ? {
                     ...u,
+                    name: resolvedName,
+                    role: resolvedRole,
                     googleUid: normalizedGoogle.uid,
                     photoURL: normalizedGoogle.photoURL || u.photoURL || '',
                     authProvider: 'google.com',
@@ -1611,7 +1655,7 @@
           setGoogleAuthModalMode(null);
 
           if (mode === 'admin') {
-            if (existingUser.role !== 'admin') {
+            if (resolvedRole !== 'admin') {
               showToast(
                 `Signed in as ${existingUser.email}, which is an Attendee account without CCISD Admin privileges.`,
                 'error'
@@ -1633,7 +1677,7 @@
             setAttendeeTab('my-schedule');
           }
           showToast(
-            `Signed in with Google as ${existingUser.name} (${existingUser.email}). Loaded your personal schedule!`
+            `Signed in with Google as ${resolvedName} (${existingUser.email}). Loaded your personal schedule!`
           );
           return true;
         }
