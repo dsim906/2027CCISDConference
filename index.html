@@ -161,21 +161,7 @@
     }
 
     // OPTIONAL FOR LIVE MULTI-DEVICE CLOUD SYNC & GOOGLE OAUTH ON GITHUB PAGES:
-    // Paste your Firebase Web App config object below (from Firebase Console ->
-    // Project Settings -> Your Apps), enable Authentication -> Google, and enable
-    // Cloud Firestore. If left as `null`, the site runs immediately on GitHub Pages
-    // using Google Sheets Auto-Sync and responsive browser state.
     const GITHUB_FIREBASE_CONFIG = null;
-    /* Example:
-    const GITHUB_FIREBASE_CONFIG = {
-      apiKey: "YOUR_API_KEY",
-      authDomain: "your-project.firebaseapp.com",
-      projectId: "your-project",
-      storageBucket: "your-project.appspot.com",
-      messagingSenderId: "123456789",
-      appId: "1:123456789:web:abcdef"
-    };
-    */
 
     const firebaseConfig =
       GITHUB_FIREBASE_CONFIG ||
@@ -1157,7 +1143,7 @@
         }
       });
       const [sheetsAutoSync, setSheetsAutoSync] = useState(true);
-      const [sheetsSyncStatus, setSheetsSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'error'
+      const [sheetsSyncStatus, setSheetsSyncStatus] = useState('idle');
       const [lastSheetsSyncAt, setLastSheetsSyncAt] = useState('');
       const [sheetsInitialLoaded, setSheetsInitialLoaded] = useState(false);
 
@@ -1172,7 +1158,7 @@
       });
       const [pendingGoogleOnboarding, setPendingGoogleOnboarding] = useState(null);
 
-      // Resolved Google OAuth 2.0 Client ID (from Branding/Master Sheet, top constant, or local cache)
+      // Resolved Google OAuth 2.0 Client ID
       const effectiveGoogleClientId = useMemo(() => {
         let localCid = '';
         try {
@@ -1371,7 +1357,6 @@
         };
 
         try {
-          // Using text/plain avoids CORS preflight blocks on Google Apps Script Web Apps
           const res = await fetch(cleanUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -1433,27 +1418,31 @@
 
             if (data.state && typeof data.state === 'object') {
               isRemoteUpdateRef.current = true;
-              const s = data.state;
-              if (s.branding) {
+              const baseState = data.state;
+              const mergedState = data.tabRows
+                ? mergeGoogleSheetTabsIntoState(baseState, data.tabRows)
+                : baseState;
+
+              if (mergedState.branding) {
                 setBranding({
-                  ...s.branding,
+                  ...mergedState.branding,
                   googleOAuthClientId:
-                    s.branding.googleOAuthClientId || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
+                    mergedState.branding.googleOAuthClientId || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
                 });
               }
-              if (s.sessionTracks) setSessionTracks(s.sessionTracks);
-              if (s.formFields) setFormFields(s.formFields);
-              if (s.sessions) setSessions(s.sessions);
-              if (s.users) setUsers(ensurePrimaryAdminUsers(s.users));
-              if (s.rsvps) setRsvps(s.rsvps);
-              if (s.checkins) setCheckins(s.checkins);
-              if (s.announcements) setAnnouncements(s.announcements);
-              if (s.floorRooms) setFloorRooms(s.floorRooms);
-              if (s.eventGuide) setEventGuide(s.eventGuide);
-              if (s.engagement) setEngagement(s.engagement);
+              if (mergedState.sessionTracks) setSessionTracks(mergedState.sessionTracks);
+              if (mergedState.formFields) setFormFields(mergedState.formFields);
+              if (mergedState.sessions) setSessions(mergedState.sessions);
+              if (mergedState.users) setUsers(ensurePrimaryAdminUsers(mergedState.users));
+              if (mergedState.rsvps) setRsvps(mergedState.rsvps);
+              if (mergedState.checkins) setCheckins(mergedState.checkins);
+              if (mergedState.announcements) setAnnouncements(mergedState.announcements);
+              if (mergedState.floorRooms) setFloorRooms(mergedState.floorRooms);
+              if (mergedState.eventGuide) setEventGuide(mergedState.eventGuide);
+              if (mergedState.engagement) setEngagement(mergedState.engagement);
               setTimeout(() => {
                 isRemoteUpdateRef.current = false;
-              }, 80);
+              }, 120);
               setSheetsSyncStatus('connected');
               setLastSheetsSyncAt(
                 new Date().toLocaleTimeString([], {
@@ -1464,11 +1453,45 @@
               );
               setSheetsInitialLoaded(true);
               if (!silent) {
-                showToast('Loaded latest conference data from Google Sheets!');
+                showToast('Loaded & merged latest edits from your Master Google Sheet!');
+              }
+              return true;
+            } else if (data.tabRows && Object.keys(data.tabRows).length > 0) {
+              isRemoteUpdateRef.current = true;
+              const mergedState = mergeGoogleSheetTabsIntoState(
+                {
+                  branding,
+                  sessionTracks,
+                  formFields,
+                  sessions,
+                  users,
+                  rsvps,
+                  checkins,
+                  announcements,
+                  floorRooms,
+                  eventGuide,
+                  engagement
+                },
+                data.tabRows
+              );
+              if (mergedState.sessionTracks) setSessionTracks(mergedState.sessionTracks);
+              if (mergedState.sessions) setSessions(mergedState.sessions);
+              if (mergedState.users) setUsers(ensurePrimaryAdminUsers(mergedState.users));
+              if (mergedState.rsvps) setRsvps(mergedState.rsvps);
+              if (mergedState.checkins) setCheckins(mergedState.checkins);
+              if (mergedState.announcements) setAnnouncements(mergedState.announcements);
+              if (mergedState.floorRooms) setFloorRooms(mergedState.floorRooms);
+              if (mergedState.engagement) setEngagement(mergedState.engagement);
+              setTimeout(() => {
+                isRemoteUpdateRef.current = false;
+              }, 120);
+              setSheetsSyncStatus('connected');
+              setSheetsInitialLoaded(true);
+              if (!silent) {
+                showToast('Loaded rows from your Master Google Sheet!');
               }
               return true;
             } else {
-              // Brand-new auto-created Google Sheet — seed all 9 tabs automatically!
               setSheetsInitialLoaded(true);
               await pushStateToGoogleSheets(cleanUrl, silent);
               return true;
@@ -1497,6 +1520,32 @@
         }
         pullStateFromGoogleSheets(sheetsWebAppUrl, true);
       }, [sheetsWebAppUrl]);
+
+      // Auto-pull direct Google Sheet edits whenever returning to the browser tab or every 25s
+      useEffect(() => {
+        if (!sheetsWebAppUrl || !sheetsAutoSync || !sheetsInitialLoaded) return undefined;
+
+        const handleFocusOrVisible = () => {
+          if (document.visibilityState === 'visible' && sheetsSyncStatus !== 'syncing') {
+            pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+          }
+        };
+
+        window.addEventListener('focus', handleFocusOrVisible);
+        document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+        const intervalId = setInterval(() => {
+          if (document.visibilityState === 'visible' && sheetsSyncStatus !== 'syncing') {
+            pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+          }
+        }, 25000);
+
+        return () => {
+          window.removeEventListener('focus', handleFocusOrVisible);
+          document.removeEventListener('visibilitychange', handleFocusOrVisible);
+          clearInterval(intervalId);
+        };
+      }, [sheetsWebAppUrl, sheetsAutoSync, sheetsInitialLoaded, sheetsSyncStatus]);
 
       // Auto-sync any registration, RSVP, track edit, or 6-char check-in to Google Sheets
       useEffect(() => {
@@ -1599,7 +1648,6 @@
           return false;
         }
 
-        // Optional Admin-configured Google Workspace domain restriction
         const rawDomains = (branding.allowedGoogleDomains || '').trim();
         if (rawDomains) {
           const allowedList = rawDomains
@@ -2624,7 +2672,6 @@
             className="relative overflow-hidden text-white pt-12 sm:pt-20"
           >
             <div className="max-w-6xl mx-auto px-4 sm:px-6 pb-12 sm:pb-16 grid lg:grid-cols-12 gap-10 lg:gap-14 items-center relative z-10">
-              {/* Hero Copy & Primary Call-to-Action */}
               <div className="lg:col-span-7 space-y-6">
                 <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-slate-950/75 border border-sky-200/30 text-xs font-extrabold tracking-wider uppercase text-teal-200">
                   <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
@@ -2643,7 +2690,6 @@
                   </p>
                 </div>
 
-                {/* Clean Date & Location Pills */}
                 <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm font-bold">
                   <span className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-950/70 border border-sky-200/25 text-amber-200">
                     <Calendar className="w-4 h-4 shrink-0 text-amber-300" />
@@ -2655,7 +2701,6 @@
                   </span>
                 </div>
 
-                {/* Focused Action Area */}
                 {currentAttendee ? (
                   <div className="p-5 sm:p-6 rounded-3xl bg-slate-950/85 border-2 border-emerald-300/60 backdrop-blur-md space-y-4 max-w-xl shadow-xl">
                     <div className="flex items-center gap-3.5">
@@ -2700,7 +2745,6 @@
                 )}
               </div>
 
-              {/* Uncluttered Constellation Emblem Card */}
               <div className="lg:col-span-5 flex flex-col items-center lg:items-end justify-center">
                 {branding.headerFeatureDataUrl ? (
                   <div className="w-full max-w-sm rounded-3xl overflow-hidden border-2 border-sky-200/30 bg-slate-950/80 shadow-2xl p-3 backdrop-blur-md">
@@ -2873,7 +2917,6 @@
                         }`}
                       >
                         <div className="space-y-3.5">
-                          {/* Top Metadata Row: Time Slot & Track */}
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span
                               className={`inline-flex items-center gap-1.5 font-extrabold ${
@@ -2921,7 +2964,6 @@
                           </p>
                         </div>
 
-                        {/* Separated Card Footer: Room & Action Buttons */}
                         <div className={`pt-4 border-t ${dividerLineClass} space-y-4 text-xs sm:text-sm`}>
                           <div className="flex items-center justify-between gap-3">
                             <div className="font-extrabold flex items-center gap-1.5">
@@ -6449,11 +6491,11 @@
                     </div>
 
                     <p className="text-[11px] opacity-75 leading-relaxed">
-                      <strong>Tip for GitHub Pages:</strong> Once you paste your Web App URL above, you can also paste that same URL into{' '}
+                      <strong>Tip for GitHub Pages:</strong> Your Web App URL is already saved into{' '}
                       <code className="px-1.5 py-0.5 rounded bg-slate-950 font-mono text-amber-200">
                         DEFAULT_GOOGLE_SHEETS_WEBAPP_URL
                       </code>{' '}
-                      at the top of <code className="font-mono">index.html</code> so every visitor’s phone and laptop automatically connects to the exact same Google Sheet!
+                      at the top of <code className="font-mono">index.html</code> so every visitor’s phone and laptop automatically connects to your Master Google Sheet!
                     </p>
                   </div>
 
@@ -6492,10 +6534,10 @@
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h2 className="text-base font-extrabold text-indigo-300">
-                          3. One-Time 60-Second Google Drive Auto-Provisioner
+                          3. Two-Way Google Apps Script Backend (Website ↔ Google Sheet)
                         </h2>
                         <p className="opacity-80 mt-0.5">
-                          Google security requires scripts to be authorized under your own Google Account—this script builds the entire Google Sheet and all 9 tabs for you automatically!
+                          Reads live edits from all spreadsheet tabs back onto the website AND writes website updates to your Master Google Sheet.
                         </p>
                       </div>
                       <button
@@ -6503,36 +6545,36 @@
                         onClick={() => {
                           const code = buildAutoProvisionAppsScript();
                           copyTextSafely(code);
-                          showToast('Copied Auto-Builder Google Apps Script to clipboard!');
+                          showToast('Copied Two-Way Google Apps Script to clipboard!');
                         }}
                         className="px-4 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black flex items-center gap-1.5 shadow"
                       >
-                        <Check className="w-4 h-4" /> Copy Auto-Builder Script
+                        <Check className="w-4 h-4" /> Copy Two-Way Apps Script
                       </button>
                     </div>
 
-                    <ol className="list-decimal list-inside space-y-1.5 opacity-90 leading-relaxed bg-slate-950/60 p-4 rounded-xl border border-indigo-400/20">
-                      <li>
-                        Open{' '}
-                        <a
-                          href="https://script.new"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-teal-300 underline font-extrabold"
-                        >
-                          https://script.new
-                        </a>{' '}
-                        while signed into your CCISD Google Account (you do <strong>not</strong> need to create a Google Sheet first).
-                      </li>
-                      <li>
-                        Replace the default <code className="font-mono">myFunction()</code> with the{' '}
-                        <strong>Auto-Builder Script</strong> below and click <strong>Deploy → New deployment</strong>.
-                      </li>
-                      <li>
-                        Choose type <strong>Web app</strong>, set <em>Execute as:</em> <strong>Me</strong>, set{' '}
-                        <em>Who has access:</em> <strong>Anyone</strong>, click <strong>Deploy</strong>, and paste the Web App URL into Box #1 above.
-                      </li>
-                    </ol>
+                    <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-300/40 text-amber-100 space-y-1.5 leading-relaxed">
+                      <div className="font-extrabold text-amber-300">
+                        Already deployed your script? Update it in 15 seconds (your URL stays the same!):
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1">
+                        <li>
+                          Open your project at{' '}
+                          <a
+                            href="https://script.google.com"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-teal-300 underline font-extrabold"
+                          >
+                            https://script.google.com
+                          </a>
+                          , paste the updated script below over the old code, and click <strong>Save</strong>.
+                        </li>
+                        <li>
+                          Click <strong>Deploy → Manage deployments → Pencil icon (Edit)</strong> → change <em>Version</em> to <strong>New version</strong> → click <strong>Deploy</strong>. Your existing Web App URL will now sync edits both ways!
+                        </li>
+                      </ol>
+                    </div>
 
                     <textarea
                       readOnly
@@ -6747,11 +6789,10 @@
         };
       }, [googleClientId, mode]);
 
-      // 2. Direct Google OAuth 2.0 Token Popup (GIS oauth2.initTokenClient -> Google UserInfo API, or Firebase fallback)
+      // 2. Direct Google OAuth 2.0 Token Popup
       const handleRealGooglePopup = async () => {
         setOauthNotice('');
 
-        // Path A: Native Google Identity Services OAuth 2.0 Token Client (Zero Firebase Required!)
         if (googleClientId && window.google?.accounts?.oauth2) {
           setIsPopupLoading(true);
           try {
@@ -6815,7 +6856,6 @@
           }
         }
 
-        // Path B: Optional Firebase Auth Google Popup (if GITHUB_FIREBASE_CONFIG is provided)
         if (auth) {
           setIsPopupLoading(true);
           try {
@@ -6844,9 +6884,8 @@
           return;
         }
 
-        // Path C: Preview / Sandbox Hint when Client ID hasn't been pasted yet
         setOauthNotice(
-          'Google OAuth 2.0 is wired into the code! Paste your Google OAuth Client ID in Footer → Admin Login → Google OAuth & Sheets (or DEFAULT_GOOGLE_OAUTH_CLIENT_ID) to open live Google popups on GitHub Pages. For immediate preview testing, pick an account below.'
+          'Google OAuth 2.0 is wired into the code! Paste your Google OAuth Client ID in Footer → Admin Login → Google OAuth & Sheets to open live Google popups on GitHub Pages. For immediate preview testing, pick an account below.'
         );
         if (!strictOAuthOnly) setShowCustomAccountForm(true);
       };
@@ -6884,14 +6923,12 @@
               </button>
             </div>
 
-            {/* Official Rendered Google Identity Services Button (when Client ID is present) */}
             {googleClientId && (
               <div className="flex flex-col items-center justify-center space-y-2 pt-1">
                 <div ref={gsiButtonContainerRef} className="min-h-[44px] flex items-center justify-center" />
               </div>
             )}
 
-            {/* Direct OAuth 2.0 Token Popup Trigger */}
             <button
               type="button"
               onClick={handleRealGooglePopup}
@@ -6916,7 +6953,6 @@
               </div>
             )}
 
-            {/* Preview / Quick-Test Account Picker (Automatically hidden when Production Lock is enabled) */}
             {!strictOAuthOnly && (
               <>
                 <div className="space-y-2">
@@ -7760,108 +7796,271 @@
     }
 
     // ============================================================================
-    // UTILITY HELPERS (6-CHAR CODE GENERATOR, IMAGE COMPRESSION & CSV EXPORT)
+    // GOOGLE SHEETS TWO-WAY MERGE & WORKBOOK HELPERS
     // ============================================================================
 
-    function generateSixCharCode() {
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let result = '';
-      for (let i = 0; i < 6; i += 1) {
-        result += chars.charAt(Math.floor(Math.random() * chars.length));
-      }
-      return result;
-    }
+    function mergeGoogleSheetTabsIntoState(baseState, tabRows) {
+      if (!tabRows || typeof tabRows !== 'object') return baseState;
+      const merged = { ...baseState };
 
-    function compressImageFile(file, maxDimension, onDone) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const rawUrl = event.target?.result;
-        if (typeof rawUrl !== 'string') return;
-        const img = new window.Image();
-        img.onload = () => {
-          const scale = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, Math.round(img.width * scale));
-          canvas.height = Math.max(1, Math.round(img.height * scale));
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            onDone(rawUrl);
-            return;
+      if (Array.isArray(tabRows.Users_Roster) && tabRows.Users_Roster.length > 0) {
+        const prevUsers = Array.isArray(baseState.users) ? baseState.users : [];
+        const nextUsers = [];
+        tabRows.Users_Roster.forEach((row, idx) => {
+          const idCell = String(row[0] || '').trim();
+          const nameCell = String(row[1] || '').trim();
+          const emailCell = String(row[2] || '').trim().toLowerCase();
+          if (!nameCell && !emailCell) return;
+
+          const existing =
+            prevUsers.find((u) => idCell && u.id === idCell) ||
+            prevUsers.find((u) => emailCell && u.email.toLowerCase() === emailCell);
+
+          const rawRole = String(row[3] || existing?.role || 'attendee').trim().toLowerCase();
+          const role =
+            PRIMARY_ADMIN_EMAILS.includes(emailCell) || rawRole === 'admin'
+              ? 'admin'
+              : 'attendee';
+          const rawStatus = String(row[5] || existing?.status || 'confirmed').trim().toLowerCase();
+          const status = rawStatus === 'waitlisted' ? 'waitlisted' : 'confirmed';
+
+          const nextCustom = { ...(existing?.customResponses || {}) };
+          if (row[6] !== undefined && String(row[6]).trim() !== '') {
+            nextCustom.jobRole = String(row[6]).trim();
           }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const outputType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-          onDone(canvas.toDataURL(outputType, 0.86));
-        };
-        img.onerror = () => onDone(rawUrl);
-        img.src = rawUrl;
-      };
-      reader.readAsDataURL(file);
-    }
+          if (row[7] !== undefined && String(row[7]).trim() !== '') {
+            nextCustom.picNumber = String(row[7]).trim();
+          }
+          if (row[8] !== undefined && String(row[8]).trim() !== '') {
+            nextCustom.dietary = String(row[8]).trim();
+          }
 
-    function downloadCsvFile(filename, headers, rows) {
-      const escapeCell = (val) => {
-        const str = val === null || val === undefined ? '' : String(val);
-        return `"${str.replace(/"/g, '""')}"`;
-      };
-
-      const csvContent = [
-        headers.map(escapeCell).join(','),
-        ...rows.map((row) => row.map(escapeCell).join(','))
-      ].join('\n');
-
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', filename);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    }
-
-    function copyTextSafely(text) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch(() => {
-          fallbackCopyText(text);
+          nextUsers.push({
+            id: idCell || existing?.id || `usr-sheet-${idx + 1}-${emailCell || Date.now()}`,
+            name: nameCell || existing?.name || emailCell.split('@')[0] || 'Educator',
+            email: emailCell || existing?.email || '',
+            role,
+            district: String(row[4] || '').trim() || existing?.district || 'Copper Country ISD',
+            authProvider: 'google.com',
+            googleUid: existing?.googleUid || `google-sheet-${idx + 1}`,
+            photoURL: existing?.photoURL || '',
+            googleVerified: existing?.googleVerified ?? Boolean(emailCell),
+            status,
+            registeredAt: String(row[9] || '').trim() || existing?.registeredAt || new Date().toISOString(),
+            customResponses: nextCustom
+          });
         });
-      } else {
-        fallbackCopyText(text);
+        if (nextUsers.length > 0) {
+          merged.users = nextUsers;
+        }
       }
-    }
 
-    // Decodes a Google Identity Services (GIS) OAuth 2.0 JWT ID credential payload
-    function decodeGoogleCredentialJwt(jwtToken) {
-      if (!jwtToken || typeof jwtToken !== 'string') return null;
-      try {
-        const parts = jwtToken.split('.');
-        if (parts.length < 2) return null;
-        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-        const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-        const binary = atob(padded);
-        const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-        const jsonText = new TextDecoder('utf-8').decode(bytes);
-        return JSON.parse(jsonText);
-      } catch (err) {
-        console.error('Failed to decode Google JWT credential:', err);
-        return null;
+      if (Array.isArray(tabRows.Sessions_Agenda) && tabRows.Sessions_Agenda.length > 0) {
+        const prevSessions = Array.isArray(baseState.sessions) ? baseState.sessions : [];
+        const nextSessions = [];
+        tabRows.Sessions_Agenda.forEach((row, idx) => {
+          const idCell = String(row[0] || '').trim();
+          const timeSlotCell = String(row[1] || '').trim();
+          const titleCell = String(row[2] || '').trim();
+          if (!titleCell) return;
+
+          const existing =
+            prevSessions.find((s) => idCell && s.id === idCell) ||
+            prevSessions.find((s) => s.title.toLowerCase() === titleCell.toLowerCase());
+
+          const capParsed = Number(row[5]);
+          const rawCode = String(row[6] || '').trim().toUpperCase();
+
+          nextSessions.push({
+            id: idCell || existing?.id || `ses-sheet-${idx + 1}`,
+            timeSlot: timeSlotCell || existing?.timeSlot || '10:00 AM - 11:15 AM',
+            title: titleCell,
+            track: String(row[3] || '').trim() || existing?.track || 'Keynote & General',
+            room: String(row[4] || '').trim() || existing?.room || 'Main Auditorium',
+            capacity: Number.isFinite(capParsed) && capParsed > 0 ? capParsed : existing?.capacity || 40,
+            code: rawCode || existing?.code || generateSixCharCode(),
+            speaker: String(row[7] || '').trim() || existing?.speaker || 'CCISD Presenter',
+            speakerBio: existing?.speakerBio || '',
+            resourcesUrl: String(row[8] || '').trim() || existing?.resourcesUrl || '',
+            description: String(row[9] || '').trim() || existing?.description || ''
+          });
+        });
+        if (nextSessions.length > 0) {
+          merged.sessions = nextSessions;
+        }
       }
+
+      const trackSet = new Set();
+      if (Array.isArray(tabRows.Tracks) && tabRows.Tracks.length > 0) {
+        tabRows.Tracks.forEach((row) => {
+          const tName = String(row[1] || row[0] || '').trim();
+          if (tName && Number.isNaN(Number(tName))) {
+            trackSet.add(tName);
+          }
+        });
+      } else if (Array.isArray(merged.sessionTracks)) {
+        merged.sessionTracks.forEach((t) => trackSet.add(t));
+      }
+      (merged.sessions || []).forEach((s) => {
+        if (s.track) trackSet.add(s.track);
+      });
+      if (trackSet.size > 0) {
+        merged.sessionTracks = Array.from(trackSet);
+      }
+
+      if (Array.isArray(tabRows.Session_RSVPs)) {
+        const usersList = merged.users || [];
+        const sessionsList = merged.sessions || [];
+        const nextRsvps = [];
+        tabRows.Session_RSVPs.forEach((row) => {
+          const nameCell = String(row[0] || '').trim().toLowerCase();
+          const emailCell = String(row[1] || '').trim().toLowerCase();
+          const sesTitleCell = String(row[4] || '').trim().toLowerCase();
+          const statusCell = String(row[6] || 'confirmed').trim().toLowerCase();
+          const userIdCell = String(row[7] || '').trim();
+          const sessionIdCell = String(row[8] || '').trim();
+
+          const matchedUser =
+            usersList.find((u) => userIdCell && u.id === userIdCell) ||
+            usersList.find((u) => emailCell && u.email.toLowerCase() === emailCell) ||
+            usersList.find((u) => nameCell && u.name.toLowerCase() === nameCell);
+
+          const matchedSession =
+            sessionsList.find((s) => sessionIdCell && s.id === sessionIdCell) ||
+            sessionsList.find((s) => sesTitleCell && s.title.toLowerCase() === sesTitleCell);
+
+          if (matchedUser && matchedSession) {
+            const exists = nextRsvps.some(
+              (r) => r.userId === matchedUser.id && r.sessionId === matchedSession.id
+            );
+            if (!exists) {
+              nextRsvps.push({
+                userId: matchedUser.id,
+                sessionId: matchedSession.id,
+                status: statusCell === 'waitlisted' ? 'waitlisted' : 'confirmed'
+              });
+            }
+          }
+        });
+        merged.rsvps = nextRsvps;
+      }
+
+      if (Array.isArray(tabRows.Session_CheckIns)) {
+        const usersList = merged.users || [];
+        const sessionsList = merged.sessions || [];
+        const prevCheckins = Array.isArray(baseState.checkins) ? baseState.checkins : [];
+        const nextCheckins = [];
+        tabRows.Session_CheckIns.forEach((row, idx) => {
+          const chkIdCell = String(row[0] || '').trim();
+          const tsCell = String(row[1] || '').trim();
+          const nameCell = String(row[2] || '').trim().toLowerCase();
+          const emailCell = String(row[3] || '').trim().toLowerCase();
+          const sesTitleCell = String(row[6] || '').trim().toLowerCase();
+          const codeCell = String(row[7] || '').trim().toUpperCase();
+          const methodCell = String(row[10] || '').trim();
+
+          const matchedUser =
+            usersList.find((u) => emailCell && u.email.toLowerCase() === emailCell) ||
+            usersList.find((u) => nameCell && u.name.toLowerCase() === nameCell);
+
+          const matchedSession =
+            sessionsList.find((s) => sesTitleCell && s.title.toLowerCase() === sesTitleCell) ||
+            sessionsList.find((s) => codeCell && (s.code || '').toUpperCase() === codeCell);
+
+          if (matchedUser && matchedSession) {
+            const existing = prevCheckins.find(
+              (c) =>
+                (chkIdCell && c.id === chkIdCell) ||
+                (c.userId === matchedUser.id && c.sessionId === matchedSession.id)
+            );
+            nextCheckins.push({
+              id: chkIdCell || existing?.id || `chk-sheet-${idx + 1}`,
+              userId: matchedUser.id,
+              sessionId: matchedSession.id,
+              timestamp: tsCell || existing?.timestamp || new Date().toISOString(),
+              method: methodCell || existing?.method || 'Google Sheet Entry'
+            });
+          }
+        });
+        merged.checkins = nextCheckins;
+      }
+
+      if (Array.isArray(tabRows.Rooms_Directory) && tabRows.Rooms_Directory.length > 0) {
+        const nextRooms = [];
+        tabRows.Rooms_Directory.forEach((row, idx) => {
+          const idCell = String(row[0] || '').trim();
+          const nameCell = String(row[1] || '').trim();
+          if (!nameCell) return;
+          nextRooms.push({
+            id: idCell || `rm-sheet-${idx + 1}`,
+            name: nameCell,
+            wing: String(row[2] || '').trim() || 'Level 1',
+            capacity: Number(row[3]) || 40,
+            notes: String(row[4] || '').trim()
+          });
+        });
+        if (nextRooms.length > 0) {
+          merged.floorRooms = nextRooms;
+        }
+      }
+
+      if (Array.isArray(tabRows.Announcements)) {
+        const nextAnns = [];
+        tabRows.Announcements.forEach((row, idx) => {
+          const idCell = String(row[0] || '').trim();
+          const titleCell = String(row[1] || '').trim();
+          const msgCell = String(row[2] || '').trim();
+          if (!titleCell && !msgCell) return;
+          const urgentRaw = String(row[4] || '').trim().toUpperCase();
+          nextAnns.push({
+            id: idCell || `ann-sheet-${idx + 1}`,
+            title: titleCell || 'Conference Update',
+            message: msgCell,
+            audience: String(row[3] || '').trim() || 'All Attendees',
+            urgent: urgentRaw === 'YES' || urgentRaw === 'TRUE' || urgentRaw === '1',
+            createdAt: String(row[5] || '').trim() || new Date().toISOString()
+          });
+        });
+        merged.announcements = nextAnns;
+      }
+
+      if (Array.isArray(tabRows.Survey_Feedback)) {
+        const usersList = merged.users || [];
+        const sessionsList = merged.sessions || [];
+        const nextSurveys = [];
+        tabRows.Survey_Feedback.forEach((row, idx) => {
+          const idCell = String(row[0] || '').trim();
+          const sesTitleCell = String(row[1] || '').trim().toLowerCase();
+          const emailCell = String(row[3] || '').trim().toLowerCase();
+          const ratingNum = Math.min(5, Math.max(1, Number(row[4]) || 5));
+          const commentCell = String(row[5] || '').trim();
+          if (!sesTitleCell && !commentCell) return;
+
+          const matchedSession = sessionsList.find(
+            (s) => s.title.toLowerCase() === sesTitleCell
+          );
+          const matchedUser = usersList.find(
+            (u) => emailCell && u.email.toLowerCase() === emailCell
+          );
+
+          nextSurveys.push({
+            id: idCell || `srv-sheet-${idx + 1}`,
+            sessionId: matchedSession?.id || sessionsList[0]?.id || 'ses-1',
+            userId: matchedUser?.id || 'guest',
+            rating: ratingNum,
+            comment: commentCell,
+            createdAt: String(row[6] || '').trim() || new Date().toISOString()
+          });
+        });
+        merged.engagement = {
+          ...(merged.engagement || DEFAULT_ENGAGEMENT),
+          surveys: nextSurveys
+        };
+      }
+
+      return merged;
     }
 
-    function fallbackCopyText(text) {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-      } catch (_) {}
-      document.body.removeChild(ta);
-    }
-
-    // Builds clean, structured rows for all 8 human-readable Google Sheets tabs
     function buildTabularSheetsPayload(snapshot) {
       const usersList = snapshot.users || [];
       const sessionsList = snapshot.sessions || [];
@@ -8033,7 +8232,6 @@
       };
     }
 
-    // Generates a multi-worksheet SpreadsheetML workbook (.xls) that opens directly in Google Sheets with all tabs intact
     function downloadMultiTabSpreadsheetXml(snapshot) {
       const tabs = buildTabularSheetsPayload(snapshot);
       const escXml = (val) =>
@@ -8092,7 +8290,6 @@
       URL.revokeObjectURL(url);
     }
 
-    // Returns a self-provisioning Google Apps Script that automatically creates the Google Sheet & all 9 tabs
     function buildAutoProvisionAppsScript() {
       return [
         '// ============================================================================',
@@ -8147,11 +8344,25 @@
         '  if (rawJson) {',
         '    try { parsed = JSON.parse(rawJson); } catch (err) { parsed = null; }',
         '  }',
+        '  var dataTabs = ["Users_Roster", "Sessions_Agenda", "Session_RSVPs", "Session_CheckIns", "Tracks", "Rooms_Directory", "Announcements", "Survey_Feedback"];',
+        '  var tabRows = {};',
+        '  for (var i = 0; i < dataTabs.length; i++) {',
+        '    var tName = dataTabs[i];',
+        '    var tSheet = ss.getSheetByName(tName);',
+        '    if (tSheet && tSheet.getLastRow() >= 2) {',
+        '      var numRows = tSheet.getLastRow() - 1;',
+        '      var numCols = Math.max(tSheet.getLastColumn(), (TAB_SPEC[tName] || []).length);',
+        '      tabRows[tName] = tSheet.getRange(2, 1, numRows, numCols).getDisplayValues();',
+        '    } else {',
+        '      tabRows[tName] = [];',
+        '    }',
+        '  }',
         '  return ContentService.createTextOutput(JSON.stringify({',
         '    ok: true,',
         '    spreadsheetId: ss.getId(),',
         '    spreadsheetUrl: ss.getUrl(),',
-        '    state: parsed',
+        '    state: parsed,',
+        '    tabRows: tabRows',
         '  })).setMimeType(ContentService.MimeType.JSON);',
         '}',
         '',
@@ -8195,6 +8406,104 @@
         '  }',
         '}'
       ].join('\n');
+    }
+
+    // ============================================================================
+    // UTILITY HELPERS (JWT DECODER, CLIPBOARD, 6-CHAR CODES & CSV EXPORT)
+    // ============================================================================
+
+    function decodeGoogleCredentialJwt(credentialToken) {
+      if (!credentialToken || typeof credentialToken !== 'string') return null;
+      try {
+        const parts = credentialToken.split('.');
+        if (parts.length < 2) return null;
+        const base64Url = parts[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        const jsonPayload = decodeURIComponent(
+          atob(base64)
+            .split('')
+            .map((c) => `%${(`00${c.charCodeAt(0).toString(16)}`).slice(-2)}`)
+            .join('')
+        );
+        return JSON.parse(jsonPayload);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function copyTextSafely(text) {
+      if (!text) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+        return;
+      }
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } catch (_) {}
+      document.body.removeChild(textarea);
+    }
+
+    function generateSixCharCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let result = '';
+      for (let i = 0; i < 6; i += 1) {
+        result += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return result;
+    }
+
+    function compressImageFile(file, maxDimension, onDone) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const rawUrl = event.target?.result;
+        if (typeof rawUrl !== 'string') return;
+        const img = new window.Image();
+        img.onload = () => {
+          const scale = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            onDone(rawUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const outputType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+          onDone(canvas.toDataURL(outputType, 0.86));
+        };
+        img.onerror = () => onDone(rawUrl);
+        img.src = rawUrl;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function downloadCsvFile(filename, headers, rows) {
+      const escapeCell = (val) => {
+        const str = val === null || val === undefined ? '' : String(val);
+        return `"${str.replace(/"/g, '""')}"`;
+      };
+
+      const csvContent = [
+        headers.map(escapeCell).join(','),
+        ...rows.map((row) => row.map(escapeCell).join(','))
+      ].join('\n');
+
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', filename);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
     }
 
     // Mount the CCISD Constellation Conference Platform
