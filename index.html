@@ -1936,12 +1936,22 @@
           return;
         }
 
-        const userConfirmedSessionIds = rsvps
-          .filter((r) => r.userId === targetUserId && r.status === 'confirmed')
+        const userScheduledSessionIds = rsvps
+          .filter((r) => r.userId === targetUserId)
           .map((r) => r.sessionId);
         const conflictingSession = sessions.find(
-          (s) => userConfirmedSessionIds.includes(s.id) && s.timeSlot === session.timeSlot
+          (s) =>
+            userScheduledSessionIds.includes(s.id) &&
+            (s.timeSlot || '').trim().toLowerCase() === (session.timeSlot || '').trim().toLowerCase()
         );
+
+        if (conflictingSession) {
+          showToast(
+            `Time Conflict: You are already registered for "${conflictingSession.title}" during ${session.timeSlot}. Remove that session first if you want to switch.`,
+            'error'
+          );
+          return;
+        }
 
         const roomConfirmedCount = rsvps.filter(
           (r) => r.sessionId === sessionId && r.status === 'confirmed'
@@ -1952,11 +1962,6 @@
 
         if (rsvpStatus === 'waitlisted') {
           showToast(`Room full — added to waitlist for "${session.title}".`, 'warning');
-        } else if (conflictingSession) {
-          showToast(
-            `Added "${session.title}" (Note: overlaps ${session.timeSlot} with "${conflictingSession.title}").`,
-            'warning'
-          );
         } else {
           showToast(`Saved "${session.title}" to your personal schedule!`);
         }
@@ -2908,6 +2913,13 @@
                     const seatsLeft = Math.max(0, Number(ses.capacity || 0) - confirmedSeats);
                     const isSavedByMe = myRsvpIds.has(ses.id);
                     const isCheckedInByMe = myCheckinIds.has(ses.id);
+                    const overlapsMySchedule =
+                      !isSavedByMe &&
+                      sessions.some(
+                        (s) =>
+                          myRsvpIds.has(s.id) &&
+                          (s.timeSlot || '').trim().toLowerCase() === (ses.timeSlot || '').trim().toLowerCase()
+                      );
 
                     return (
                       <article
@@ -2982,10 +2994,16 @@
                               className={`px-4 py-2.5 rounded-xl text-xs font-extrabold transition ${
                                 isSavedByMe
                                   ? 'bg-rose-500/20 text-rose-200 border border-rose-300/40'
+                                  : overlapsMySchedule
+                                  ? 'bg-slate-700/70 text-slate-300 border border-slate-500/40 cursor-not-allowed'
                                   : 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow-sm'
                               }`}
                             >
-                              {isSavedByMe ? 'Remove from Schedule' : '+ Add to My Schedule'}
+                              {isSavedByMe
+                                ? 'Remove from Schedule'
+                                : overlapsMySchedule
+                                ? 'Time Slot Booked'
+                                : '+ Add to My Schedule'}
                             </button>
                             <button
                               type="button"
@@ -3174,12 +3192,10 @@
           'Track',
           'Room Location',
           'Presenter',
-          'RSVP Status',
-          'Attendance Check-In'
+          'RSVP Status'
         ];
         const rows = myRsvps.map((r) => {
           const ses = sessions.find((s) => s.id === r.sessionId);
-          const chk = myCheckins.find((c) => c.sessionId === r.sessionId);
           return [
             currentUser.name,
             currentUser.email,
@@ -3189,13 +3205,7 @@
             ses?.track || '',
             ses?.room || '',
             ses?.speaker || '',
-            r.status,
-            chk
-              ? `Verified (${new Date(chk.timestamp).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit'
-                })})`
-              : 'Pending 6-Char Code'
+            r.status
           ];
         });
         downloadCsvFile(
@@ -3646,27 +3656,31 @@
                         </div>
 
                         {overlapsExisting && (
-                          <div className="text-[11px] text-amber-300 font-semibold">
-                            Note: You already have another session saved during {ses.timeSlot}.
-                          </div>
-                        )}
+                      <div className="text-[11px] text-rose-300 font-semibold">
+                        Time Conflict: You already have a session scheduled during {ses.timeSlot}. Remove it first to switch.
+                      </div>
+                    )}
 
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onToggleRsvp(ses.id)}
-                            className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition ${
-                              myRsvp
-                                ? 'bg-rose-500/20 text-rose-200 border border-rose-400/30'
-                                : 'bg-emerald-400 text-slate-950'
-                            }`}
-                          >
-                            {myRsvp
-                              ? myRsvp.status === 'waitlisted'
-                                ? 'Leave Session Waitlist'
-                                : '✓ In My Schedule (Remove)'
-                              : '+ Add to My Schedule'}
-                          </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onToggleRsvp(ses.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition ${
+                          myRsvp
+                            ? 'bg-rose-500/20 text-rose-200 border border-rose-400/30'
+                            : overlapsExisting
+                            ? 'bg-slate-700/70 text-slate-300 border border-slate-500/40 cursor-not-allowed'
+                            : 'bg-emerald-400 text-slate-950'
+                        }`}
+                      >
+                        {myRsvp
+                          ? myRsvp.status === 'waitlisted'
+                            ? 'Leave Session Waitlist'
+                            : '✓ In My Schedule (Remove)'
+                          : overlapsExisting
+                          ? 'Time Slot Already Booked'
+                          : '+ Add to My Schedule'}
+                      </button>
 
                           <div className="flex items-center gap-2">
                             {myCheckin && (
