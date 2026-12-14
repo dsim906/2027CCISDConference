@@ -570,7 +570,9 @@
         'Complimentary buffet lunch is served from 11:30 AM – 12:45 PM in the Commons Cafeteria. Vegetarian, vegan, and gluten-free stations are clearly labeled.',
       scechInstructions:
         'Sign in to your Attendee Portal and enter the 6-character session code announced in each room, then submit your brief session feedback rating.',
-      helpDeskContact: 'Stop by the Welcome Desk in the Main Lobby or email inservice@ccisd.net.'
+      helpDeskContact: 'Stop by the Welcome Desk in the Main Lobby or email inservice@ccisd.net.',
+      roomMapDataUrl: '',
+      roomMapCaption: 'Conference Building & Breakout Room Map'
     };
 
     const DEFAULT_ENGAGEMENT = {
@@ -2965,7 +2967,7 @@
             )}
 
             {/* SECTION 3: VENUE DIRECTORY & ATTENDEE LOGISTICS */}
-            {(branding.showFloorPlanPublic || branding.showEventGuidePublic) && (
+            {branding.showEventGuidePublic && (
               <section
                 id="public-venue-guide"
                 aria-labelledby="venue-logistics-heading"
@@ -2983,56 +2985,24 @@
                     <div className={`h-px flex-1 border-t ${dividerLineClass}`} />
                   </div>
                   <h2 id="venue-logistics-heading" className="text-2xl sm:text-3xl font-black">
-                    Room Directory & Attendee Guide
+                    Attendee Event Guide{eventGuide.roomMapDataUrl ? ' & Room Map' : ''}
                   </h2>
                   <p className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-700'}`}>
                     Everything you need on site at {branding.venueName}.
                   </p>
                 </div>
 
-                <div className="grid lg:grid-cols-12 gap-8 lg:gap-10 items-start">
-                  {branding.showFloorPlanPublic && (
-                    <div
-                      className={`${
-                        branding.showEventGuidePublic ? 'lg:col-span-7' : 'lg:col-span-12'
-                      } ${cardClass} rounded-3xl p-6 sm:p-8 space-y-5`}
-                    >
-                      <div className={`pb-4 border-b ${dividerLineClass}`}>
-                        <h3 className="text-lg sm:text-xl font-black flex items-center gap-2.5">
-                          <Building2 className="w-5 h-5 text-teal-400 shrink-0" />
-                          <span>Breakout Room Locations</span>
-                        </h3>
-                        <p className="text-xs opacity-80 mt-1">
-                          Building wings, room capacities, and scheduled sessions
-                        </p>
-                      </div>
-                      <RoomLocationsList
-                        floorRooms={floorRooms}
-                        sessions={sessions}
-                        personalSessionIds={myRsvpIds}
-                        subtleCardClass={subtleCardClass}
-                      />
-                    </div>
-                  )}
-
-                  {branding.showEventGuidePublic && (
-                    <div
-                      className={`${
-                        branding.showFloorPlanPublic ? 'lg:col-span-5' : 'lg:col-span-12'
-                      } ${cardClass} rounded-3xl p-6 sm:p-8 space-y-5`}
-                    >
-                      <div className={`pb-4 border-b ${dividerLineClass}`}>
-                        <h3 className="text-lg sm:text-xl font-black flex items-center gap-2.5">
-                          <BookOpen className="w-5 h-5 text-amber-400 shrink-0" />
-                          <span>Attendee Event Guide</span>
-                        </h3>
-                        <p className="text-xs opacity-80 mt-1">
-                          Wi-Fi credentials, SCECH attendance codes, lunch, and parking
-                        </p>
-                      </div>
-                      <EventGuideCards eventGuide={eventGuide} subtleCardClass={subtleCardClass} />
-                    </div>
-                  )}
+                <div className={`${cardClass} rounded-3xl p-6 sm:p-8 space-y-6`}>
+                  <div className={`pb-4 border-b ${dividerLineClass}`}>
+                    <h3 className="text-lg sm:text-xl font-black flex items-center gap-2.5">
+                      <BookOpen className="w-5 h-5 text-amber-400 shrink-0" />
+                      <span>Day-Of Information, Wi-Fi & Room Map</span>
+                    </h3>
+                    <p className="text-xs opacity-80 mt-1">
+                      Wi-Fi credentials, SCECH attendance codes, lunch, parking, and venue room layout
+                    </p>
+                  </div>
+                  <EventGuideCards eventGuide={eventGuide} subtleCardClass={subtleCardClass} />
                 </div>
               </section>
             )}
@@ -3816,30 +3786,16 @@
           )}
 
           {attendeeTab === 'guide' && (
-            <div className="grid lg:grid-cols-12 gap-6">
-              <div className={`lg:col-span-5 ${cardClass} rounded-2xl p-6 space-y-4`}>
-                <h2 className="text-lg font-black flex items-center gap-2">
-                  <BookOpen className="w-5 h-5 text-amber-400" /> Inservice Event Guide & Wi-Fi
+            <div className={`${cardClass} rounded-3xl p-6 sm:p-8 space-y-6`}>
+              <div className="pb-4 border-b border-sky-200/15">
+                <h2 className="text-lg sm:text-xl font-black flex items-center gap-2">
+                  <BookOpen className="w-5 h-5 text-amber-400" /> Inservice Event Guide, Wi-Fi & Room Map
                 </h2>
-                <EventGuideCards eventGuide={eventGuide} subtleCardClass={subtleCardClass} />
+                <p className="text-xs opacity-80 mt-1">
+                  Guest Wi-Fi credentials, SCECH check-in instructions, dining, and venue room map
+                </p>
               </div>
-
-              <div className={`lg:col-span-7 ${cardClass} rounded-2xl p-6 space-y-4`}>
-                <div>
-                  <h2 className="text-lg font-black flex items-center gap-2">
-                    <Building2 className="w-5 h-5 text-teal-400" /> Breakout Room Locations
-                  </h2>
-                  <p className="text-xs opacity-75">
-                    Rooms hosting sessions on <strong>{currentUser.name.split(' ')[0]}’s schedule</strong> are highlighted below.
-                  </p>
-                </div>
-                <RoomLocationsList
-                  floorRooms={floorRooms}
-                  sessions={sessions}
-                  personalSessionIds={myRsvpSessionIds}
-                  subtleCardClass={subtleCardClass}
-                />
-              </div>
+              <EventGuideCards eventGuide={eventGuide} subtleCardClass={subtleCardClass} />
             </div>
           )}
 
@@ -4087,13 +4043,6 @@
       });
       const [answerDrafts, setAnswerDrafts] = useState({});
 
-      const [newRoom, setNewRoom] = useState({
-        name: '',
-        wing: 'Level 1',
-        capacity: 40,
-        notes: ''
-      });
-
       const [sheetsUrlDraft, setSheetsUrlDraft] = useState(sheetsWebAppUrl || '');
       useEffect(() => {
         setSheetsUrlDraft(sheetsWebAppUrl || '');
@@ -4135,7 +4084,7 @@
         { id: 'checkins', label: `Session Check-Ins (${checkins.length})`, icon: KeyRound },
         { id: 'form-builder', label: 'Form Builder & Cap', icon: Sliders },
         { id: 'branding', label: 'Branding & Theme Studio', icon: Palette },
-        { id: 'rooms-guide', label: 'Room Locations & Guide', icon: Building2 },
+        { id: 'rooms-guide', label: 'Event Guide & Room Map', icon: BookOpen },
         { id: 'announcements', label: 'Announcements', icon: Megaphone },
         { id: 'engagement', label: 'Live Polls, Q&A & Surveys', icon: MessageSquare },
         { id: 'exports', label: 'Unified CSV Exports', icon: Download }
@@ -5774,8 +5723,7 @@
                       {[
                         ['showAnnouncements', 'Show Announcements'],
                         ['showAgendaPreview', 'Show Public Agenda'],
-                        ['showFloorPlanPublic', 'Show Room Locations Directory'],
-                        ['showEventGuidePublic', 'Show Public Event Guide']
+                        ['showEventGuidePublic', 'Show Public Event Guide & Room Map']
                       ].map(([key, label]) => (
                         <label key={key} className="flex items-center gap-2 font-bold cursor-pointer">
                           <input
@@ -5793,82 +5741,79 @@
 
               {adminTab === 'rooms-guide' && (
                 <div className="space-y-6">
-                  <h1 className="text-2xl font-black">Room Locations & Attendee Event Guide</h1>
+                  <h1 className="text-2xl font-black">Attendee Event Guide & Room Map</h1>
 
+                  {/* Room Map Uploader & Preview */}
                   <div className={`${cardClass} rounded-2xl p-5 space-y-4 text-xs`}>
-                    <div>
-                      <h2 className="text-base font-extrabold">Breakout Room Locations Directory</h2>
-                      <p className="opacity-75">
-                        Manage room names, building wings/floors, capacities, and accessibility or equipment notes listed for attendees.
-                      </p>
-                    </div>
-
-                    <div className="grid sm:grid-cols-12 gap-2.5 pt-1">
-                      <input
-                        type="text"
-                        placeholder="Room Name (e.g. Room 105)"
-                        value={newRoom.name}
-                        onChange={(e) => setNewRoom({ ...newRoom, name: e.target.value })}
-                        className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Wing / Floor (e.g. East Wing • Level 1)"
-                        value={newRoom.wing}
-                        onChange={(e) => setNewRoom({ ...newRoom, wing: e.target.value })}
-                        className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
-                      <input
-                        type="number"
-                        placeholder="Capacity"
-                        value={newRoom.capacity}
-                        onChange={(e) =>
-                          setNewRoom({ ...newRoom, capacity: Number(e.target.value || 40) })
-                        }
-                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Notes (AV, accessibility, laptops...)"
-                        value={newRoom.notes}
-                        onChange={(e) => setNewRoom({ ...newRoom, notes: e.target.value })}
-                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!newRoom.name.trim()) {
-                            showToast('Please enter a room name.', 'error');
-                            return;
-                          }
-                          setFloorRooms((prev) => [
-                            ...prev,
-                            {
-                              id: `rm-${Date.now()}`,
-                              name: newRoom.name.trim(),
-                              wing: newRoom.wing.trim() || 'Level 1',
-                              capacity: Number(newRoom.capacity || 40),
-                              notes: newRoom.notes.trim()
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2 className="text-base font-extrabold text-teal-300 flex items-center gap-2">
+                          <ImageIcon className="w-4 h-4" /> Venue & Breakout Room Map
+                        </h2>
+                        <p className="opacity-75 mt-0.5">
+                          Upload an image of your building floor plan or room map to display inside the Attendee Event Guide on both the public microsite and Attendee Portal.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="px-4 py-2 rounded-xl bg-teal-400 text-slate-950 font-extrabold cursor-pointer flex items-center gap-1.5 shadow">
+                          <Upload className="w-3.5 h-3.5" />
+                          {eventGuide.roomMapDataUrl ? 'Replace Room Map' : 'Upload Room Map'}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) =>
+                              handleImageUpload(e.target.files?.[0], (dataUrl) => {
+                                setEventGuide({ ...eventGuide, roomMapDataUrl: dataUrl });
+                                showToast('Uploaded Room Map to the Attendee Event Guide!');
+                              })
                             }
-                          ]);
-                          setNewRoom({ name: '', wing: 'Level 1', capacity: 40, notes: '' });
-                          showToast('Added room location to directory.');
-                        }}
-                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-teal-400 text-slate-950 font-extrabold"
-                      >
-                        + Add Room
-                      </button>
+                          />
+                        </label>
+                        {eventGuide.roomMapDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEventGuide({ ...eventGuide, roomMapDataUrl: '' });
+                              showToast('Removed Room Map image.', 'info');
+                            }}
+                            className="px-3.5 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-bold"
+                          >
+                            Remove Map
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <RoomLocationsList
-                      floorRooms={floorRooms}
-                      sessions={sessions}
-                      subtleCardClass={subtleCardClass}
-                      onDeleteRoom={(roomId) => {
-                        setFloorRooms((prev) => prev.filter((r) => r.id !== roomId));
-                        showToast('Removed room location from directory.', 'info');
-                      }}
-                    />
+                    <div className="space-y-1">
+                      <label className="font-bold block">Room Map Heading / Caption</label>
+                      <input
+                        type="text"
+                        value={eventGuide.roomMapCaption || ''}
+                        onChange={(e) =>
+                          setEventGuide({ ...eventGuide, roomMapCaption: e.target.value })
+                        }
+                        placeholder="e.g. CCISD Regional Learning Center — Room & Wing Map"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                      />
+                    </div>
+
+                    {eventGuide.roomMapDataUrl ? (
+                      <div className="rounded-2xl bg-slate-950/70 border border-indigo-400/25 p-3 flex flex-col items-center">
+                        <img
+                          src={eventGuide.roomMapDataUrl}
+                          alt={eventGuide.roomMapCaption || 'Uploaded Conference Room Map'}
+                          className="max-h-96 w-auto object-contain rounded-xl"
+                        />
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border-2 border-dashed border-indigo-400/30 bg-slate-950/40 py-10 px-4 text-center space-y-1.5">
+                        <div className="font-bold text-slate-200">No Room Map Uploaded Yet</div>
+                        <p className="opacity-70 max-w-md mx-auto">
+                          Click <strong>Upload Room Map</strong> above to attach a PNG, JPG, or WebP map of your classrooms and hallways.
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div className={`${cardClass} rounded-2xl p-5 space-y-3 text-xs`}>
@@ -5912,9 +5857,7 @@
                         <textarea
                           rows={2}
                           value={eventGuide.lunchInfo}
-                          onChange={(e) =>
-                            setEventGuide({ ...eventGuide, lunchInfo: e.target.value })
-                          }
+                          onChange={(e) => setEventGuide({ ...eventGuide, lunchInfo: e.target.value })}
                           className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
                         />
                       </div>
@@ -6607,134 +6550,111 @@
     }
 
     // ============================================================================
-    // SHARED SUBCOMPONENTS: ROOM LOCATIONS DIRECTORY & EVENT GUIDE CARDS
+    // SHARED SUBCOMPONENTS: EVENT GUIDE & UPLOADED ROOM MAP
     // ============================================================================
 
-    function RoomLocationsList({
-      floorRooms,
-      sessions,
-      personalSessionIds,
-      subtleCardClass,
-      onDeleteRoom
-    }) {
-      if (!floorRooms || floorRooms.length === 0) {
-        return (
-          <div className="py-6 text-center text-xs opacity-70">
-            No breakout room locations listed yet.
-          </div>
-        );
-      }
-
-      return (
-        <div className="grid sm:grid-cols-2 gap-4 text-xs">
-          {floorRooms.map((rm) => {
-            const roomSessions = sessions.filter(
-              (s) =>
-                s.room.toLowerCase() === rm.name.toLowerCase() ||
-                s.room.toLowerCase().includes(rm.name.split('(')[0].trim().toLowerCase())
-            );
-            const mySessionsInRoom = personalSessionIds
-              ? roomSessions.filter((s) => personalSessionIds.has(s.id))
-              : [];
-
-            return (
-              <div
-                key={rm.id}
-                className={`${subtleCardClass} rounded-2xl p-5 flex flex-col justify-between gap-4 ${
-                  mySessionsInRoom.length > 0 ? 'ring-2 ring-emerald-400/70' : ''
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="font-extrabold text-sm flex items-center gap-1.5">
-                      <MapPin className="w-4 h-4 shrink-0 text-teal-400" />
-                      <span>{rm.name}</span>
-                    </div>
-                    {onDeleteRoom && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRoom(rm.id)}
-                        aria-label={`Remove ${rm.name}`}
-                        className="p-1 rounded-lg text-rose-300 hover:bg-rose-500/20 shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  {mySessionsInRoom.length > 0 && (
-                    <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-300/40 text-emerald-200 text-[11px] font-extrabold">
-                      ★ On Your Schedule ({mySessionsInRoom.map((s) => s.timeSlot.split('-')[0].trim()).join(', ')})
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold opacity-85">
-                    <span>{rm.wing}</span>
-                    <span>•</span>
-                    <span>Capacity: {rm.capacity}</span>
-                  </div>
-
-                  {rm.notes && <p className="opacity-85 leading-relaxed pt-0.5">{rm.notes}</p>}
-                </div>
-
-                {roomSessions.length > 0 && (
-                  <div className="pt-3 border-t border-sky-300/15 space-y-1.5">
-                    <div className="font-extrabold text-[11px] uppercase tracking-wider opacity-70">
-                      Scheduled Sessions
-                    </div>
-                    {roomSessions.map((s) => {
-                      const isMine = personalSessionIds?.has(s.id);
-                      return (
-                        <div
-                          key={s.id}
-                          className={`font-semibold leading-snug ${isMine ? 'text-emerald-300 font-extrabold' : ''}`}
-                        >
-                          {isMine ? '★ ' : '• '}
-                          {s.timeSlot}: {s.title}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      );
-    }
-
     function EventGuideCards({ eventGuide, subtleCardClass }) {
+      const [isMapZoomed, setIsMapZoomed] = useState(false);
+
       return (
-        <div className="space-y-4 text-xs sm:text-sm">
-          <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
-            <div className="font-extrabold flex items-center gap-2 text-teal-400">
-              <Wifi className="w-4 h-4 shrink-0" /> Guest Wi-Fi Access
+        <div className="space-y-6">
+          {eventGuide.roomMapDataUrl && (
+            <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-3`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-extrabold text-sm sm:text-base flex items-center gap-2 text-teal-400">
+                  <MapPin className="w-4 h-4 shrink-0" />
+                  <span>{eventGuide.roomMapCaption || 'Conference Building & Room Map'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsMapZoomed(true)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-100 border border-sky-200/25 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Eye className="w-3.5 h-3.5" /> Enlarge Map
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMapZoomed(true)}
+                className="w-full rounded-xl overflow-hidden border border-sky-200/20 bg-slate-950/60 p-2 block cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                title="Click to enlarge room map"
+              >
+                <img
+                  src={eventGuide.roomMapDataUrl}
+                  alt={eventGuide.roomMapCaption || 'Conference Building & Room Map'}
+                  className="w-full max-h-[460px] object-contain mx-auto rounded-lg"
+                />
+              </button>
             </div>
-            <div className="text-xs leading-relaxed">
-              Network: <strong>{eventGuide.wifiNetwork}</strong>
-              <br />
-              Password:{' '}
-              <code className="px-2 py-0.5 rounded bg-slate-950/60 font-mono text-amber-200">
-                {eventGuide.wifiPassword}
-              </code>
+          )}
+
+          <div className="grid sm:grid-cols-2 gap-4 text-xs sm:text-sm">
+            <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
+              <div className="font-extrabold flex items-center gap-2 text-teal-400">
+                <Wifi className="w-4 h-4 shrink-0" /> Guest Wi-Fi Access
+              </div>
+              <div className="text-xs leading-relaxed">
+                Network: <strong>{eventGuide.wifiNetwork}</strong>
+                <br />
+                Password:{' '}
+                <code className="px-2 py-0.5 rounded bg-slate-950/60 font-mono text-amber-200">
+                  {eventGuide.wifiPassword}
+                </code>
+              </div>
+            </div>
+
+            <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
+              <div className="font-extrabold text-amber-400">6-Character Session Code & SCECH Credits</div>
+              <p className="text-xs opacity-85 leading-relaxed">{eventGuide.scechInstructions}</p>
+            </div>
+
+            <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
+              <div className="font-extrabold">Lunch & Refreshments</div>
+              <p className="text-xs opacity-85 leading-relaxed">{eventGuide.lunchInfo}</p>
+            </div>
+
+            <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
+              <div className="font-extrabold">Parking & Help Desk</div>
+              <p className="text-xs opacity-85 leading-relaxed">{eventGuide.parkingInfo}</p>
+              <p className="text-xs opacity-75 pt-1">{eventGuide.helpDeskContact}</p>
             </div>
           </div>
 
-          <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
-            <div className="font-extrabold text-amber-400">6-Character Session Code & SCECH Credits</div>
-            <p className="text-xs opacity-85 leading-relaxed">{eventGuide.scechInstructions}</p>
-          </div>
-
-          <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
-            <div className="font-extrabold">Lunch & Refreshments</div>
-            <p className="text-xs opacity-85 leading-relaxed">{eventGuide.lunchInfo}</p>
-          </div>
-
-          <div className={`${subtleCardClass} rounded-2xl p-4 sm:p-5 space-y-1.5`}>
-            <div className="font-extrabold">Parking & Help Desk</div>
-            <p className="text-xs opacity-85 leading-relaxed">{eventGuide.parkingInfo}</p>
-            <p className="text-xs opacity-75 pt-1">{eventGuide.helpDeskContact}</p>
-          </div>
+          {isMapZoomed && eventGuide.roomMapDataUrl && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={eventGuide.roomMapCaption || 'Enlarged Room Map'}
+              onClick={() => setIsMapZoomed(false)}
+              className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-4 overflow-auto"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="bg-slate-900 border border-sky-200/30 rounded-3xl max-w-5xl w-full p-4 sm:p-6 space-y-3 shadow-2xl"
+              >
+                <div className="flex items-center justify-between gap-3 text-white">
+                  <h3 className="font-black text-sm sm:text-base">
+                    {eventGuide.roomMapCaption || 'Conference Building & Room Map'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setIsMapZoomed(false)}
+                    aria-label="Close enlarged room map"
+                    className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+                <div className="bg-slate-950 rounded-2xl p-2 overflow-auto max-h-[80vh]">
+                  <img
+                    src={eventGuide.roomMapDataUrl}
+                    alt={eventGuide.roomMapCaption || 'Enlarged Conference Room Map'}
+                    className="w-full h-auto object-contain mx-auto rounded-xl"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       );
     }
