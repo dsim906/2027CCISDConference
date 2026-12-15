@@ -925,6 +925,29 @@
       const [engagement, setEngagement] = useState(DEFAULT_ENGAGEMENT);
       const [correctionLogs, setCorrectionLogs] = useState([]);
 
+      // Persist branding & custom header constellation graphics locally across reloads
+      useEffect(() => {
+        try {
+          const savedBranding = localStorage.getItem('ccisd_branding_v1');
+          if (savedBranding) {
+            const parsed = JSON.parse(savedBranding);
+            if (parsed && typeof parsed === 'object') {
+              setBranding((prev) => ({
+                ...prev,
+                ...parsed,
+                googleOAuthClientId: parsed.googleOAuthClientId || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
+              }));
+            }
+          }
+        } catch (_) {}
+      }, []);
+
+      useEffect(() => {
+        try {
+          localStorage.setItem('ccisd_branding_v1', JSON.stringify(branding));
+        } catch (_) {}
+      }, [branding]);
+
       // Google Sheets Two-Way Sync State
       const [sheetsWebAppUrl, setSheetsWebAppUrl] = useState(() => {
         try {
@@ -2824,13 +2847,21 @@
             (r) => r.sessionId === s.id && r.status === 'confirmed'
           ).length;
         });
-        return Object.values(map).map((b) => ({
-          ...b,
-          openSeats: Math.max(0, b.totalSeats - b.reservedSeats)
-        }));
+        return Object.values(map)
+          .map((item) => ({
+            ...item,
+            openSeats: Math.max(0, item.totalSeats - item.reservedSeats)
+          }))
+          .sort((a, b) => getTimeSlotStartMinutes(a.slot) - getTimeSlotStartMinutes(b.slot));
       }, [sessions, rsvps]);
 
-      const allPublicSlots = useMemo(() => timeBlockStats.map((b) => b.slot), [timeBlockStats]);
+      const allPublicSlots = useMemo(
+        () =>
+          timeBlockStats
+            .map((b) => b.slot)
+            .sort((a, b) => getTimeSlotStartMinutes(a) - getTimeSlotStartMinutes(b)),
+        [timeBlockStats]
+      );
 
       const myRsvpIds = useMemo(() => {
         if (!currentAttendee) return new Set();
@@ -2843,17 +2874,23 @@
       }, [checkins, currentAttendee]);
 
       const filteredSessions = useMemo(() => {
-        return sessions.filter((s) => {
-          const matchesTrack = selectedTrack === 'ALL' || s.track === selectedTrack;
-          const matchesSlot = publicTimeSlot === 'ALL' || s.timeSlot === publicTimeSlot;
-          const q = publicSearch.trim().toLowerCase();
-          const matchesQuery =
-            !q ||
-            s.title.toLowerCase().includes(q) ||
-            s.speaker.toLowerCase().includes(q) ||
-            s.room.toLowerCase().includes(q);
-          return matchesTrack && matchesSlot && matchesQuery;
-        });
+        return sessions
+          .filter((s) => {
+            const matchesTrack = selectedTrack === 'ALL' || s.track === selectedTrack;
+            const matchesSlot = publicTimeSlot === 'ALL' || s.timeSlot === publicTimeSlot;
+            const q = publicSearch.trim().toLowerCase();
+            const matchesQuery =
+              !q ||
+              s.title.toLowerCase().includes(q) ||
+              s.speaker.toLowerCase().includes(q) ||
+              s.room.toLowerCase().includes(q);
+            return matchesTrack && matchesSlot && matchesQuery;
+          })
+          .sort(
+            (a, b) =>
+              getTimeSlotStartMinutes(a.timeSlot) - getTimeSlotStartMinutes(b.timeSlot) ||
+              a.title.localeCompare(b.title)
+          );
       }, [sessions, selectedTrack, publicTimeSlot, publicSearch]);
 
       const dividerLineClass = isDark ? 'border-sky-200/15' : 'border-slate-300';
@@ -3438,22 +3475,28 @@
         sessions.forEach((s) => {
           if (s.timeSlot && !unique.includes(s.timeSlot)) unique.push(s.timeSlot);
         });
-        return unique;
+        return unique.sort((a, b) => getTimeSlotStartMinutes(a) - getTimeSlotStartMinutes(b));
       }, [sessions]);
 
       const filteredSessions = useMemo(() => {
-        return sessions.filter((s) => {
-          const matchesTrack = trackFilter === 'ALL' || s.track === trackFilter;
-          const matchesSlot =
-            attendeeTimeSlotFilter === 'ALL' || s.timeSlot === attendeeTimeSlotFilter;
-          const q = searchQuery.trim().toLowerCase();
-          const matchesSearch =
-            !q ||
-            s.title.toLowerCase().includes(q) ||
-            s.speaker.toLowerCase().includes(q) ||
-            s.room.toLowerCase().includes(q);
-          return matchesTrack && matchesSlot && matchesSearch;
-        });
+        return sessions
+          .filter((s) => {
+            const matchesTrack = trackFilter === 'ALL' || s.track === trackFilter;
+            const matchesSlot =
+              attendeeTimeSlotFilter === 'ALL' || s.timeSlot === attendeeTimeSlotFilter;
+            const q = searchQuery.trim().toLowerCase();
+            const matchesSearch =
+              !q ||
+              s.title.toLowerCase().includes(q) ||
+              s.speaker.toLowerCase().includes(q) ||
+              s.room.toLowerCase().includes(q);
+            return matchesTrack && matchesSlot && matchesSearch;
+          })
+          .sort(
+            (a, b) =>
+              getTimeSlotStartMinutes(a.timeSlot) - getTimeSlotStartMinutes(b.timeSlot) ||
+              a.title.localeCompare(b.title)
+          );
       }, [sessions, trackFilter, attendeeTimeSlotFilter, searchQuery]);
 
       // Export CSV WITHOUT check-in code column
@@ -4986,7 +5029,13 @@
 
                   {/* Session List */}
                   <div className="space-y-3">
-                    {sessions.map((s) => {
+                    {[...sessions]
+                      .sort(
+                        (a, b) =>
+                          getTimeSlotStartMinutes(a.timeSlot) - getTimeSlotStartMinutes(b.timeSlot) ||
+                          a.title.localeCompare(b.title)
+                      )
+                      .map((s) => {
                       const rsvpCount = rsvps.filter(
                         (r) => r.sessionId === s.id && r.status === 'confirmed'
                       ).length;
@@ -5574,46 +5623,165 @@
               )}
 
               {adminTab === 'branding' && (
-                <div className={`${cardClass} rounded-2xl p-6 space-y-4 text-xs`}>
-                  <h1 className="text-xl font-black">Conference Settings & Branding</h1>
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="font-bold block mb-1">Conference Title</label>
-                      <input
-                        type="text"
-                        value={branding.title}
-                        onChange={(e) => setBranding({ ...branding, title: e.target.value })}
-                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
+                <div className="space-y-6">
+                  <div>
+                    <h1 className="text-2xl font-black">Branding, Header Constellation Graphic & Theme</h1>
+                    <p className="text-xs opacity-75">
+                      Customize the header constellation graphic, navbar icon, event title, date, and contact details.
+                    </p>
+                  </div>
+
+                  {/* Header Constellation Graphic & Navbar Logo Uploaders */}
+                  <div className="grid md:grid-cols-2 gap-4 text-xs">
+                    {/* 1. Header Constellation Featured Graphic */}
+                    <div className={`${cardClass} rounded-2xl p-5 space-y-3`}>
+                      <div className="font-extrabold text-teal-300 text-sm">
+                        1. Header Constellation Graphic (Hero Right Panel)
+                      </div>
+                      <p className="opacity-80">
+                        Upload a custom constellation or conference artwork image to replace the generated Keweenaw constellation graphic in the website header.
+                      </p>
+                      <div className="py-3 px-2 flex items-center justify-center bg-slate-950/70 rounded-2xl min-h-[140px] overflow-hidden border border-sky-200/20">
+                        {branding.headerFeatureDataUrl ? (
+                          <img
+                            src={branding.headerFeatureDataUrl}
+                            alt="Custom Header Constellation Preview"
+                            className="max-h-36 object-contain rounded-xl mx-auto"
+                          />
+                        ) : (
+                          <div className="flex items-center gap-3 px-2">
+                            <div className="w-24 h-24 rounded-xl overflow-hidden border border-sky-200/30 shrink-0">
+                              <InserviceConstellationArtwork className="w-full h-full" />
+                            </div>
+                            <span className="text-slate-200 font-semibold">
+                              Default Generated Keweenaw Constellation Graphic Active
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <label className="min-h-[44px] flex-1 px-4 py-2.5 rounded-xl bg-teal-400 hover:bg-teal-300 text-slate-950 font-extrabold text-center cursor-pointer flex items-center justify-center gap-1.5">
+                          <Icons.Upload className="w-4 h-4" /> Upload Constellation Graphic
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              compressImageFile(file, 900, (dataUrl) => {
+                                setBranding({ ...branding, headerFeatureDataUrl: dataUrl });
+                                showToast('Updated Header Constellation Graphic!');
+                              });
+                            }}
+                          />
+                        </label>
+                        {branding.headerFeatureDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBranding({ ...branding, headerFeatureDataUrl: '' });
+                              showToast('Restored default Keweenaw Constellation graphic.', 'info');
+                            }}
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-500/20 text-rose-300 font-bold"
+                          >
+                            Reset Default
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <label className="font-bold block mb-1">Event Date</label>
-                      <input
-                        type="text"
-                        value={branding.dateDisplay}
-                        onChange={(e) => setBranding({ ...branding, dateDisplay: e.target.value })}
-                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
+
+                    {/* 2. Top Navbar & Footer Icon */}
+                    <div className={`${cardClass} rounded-2xl p-5 space-y-3`}>
+                      <div className="font-extrabold text-amber-300 text-sm">
+                        2. Top Navbar & Footer Brand Icon
+                      </div>
+                      <p className="opacity-80">
+                        Upload a square or horizontal logo for the top navigation bar, footer, and printable room code sheets.
+                      </p>
+                      <div className="py-3 flex items-center justify-center bg-slate-950/70 rounded-2xl min-h-[140px] border border-sky-200/20">
+                        <CCISDEmblem
+                          customLogo={branding.logoDataUrl}
+                          logoShape={branding.logoShape}
+                          logoLightBg={branding.logoLightBg}
+                          size={72}
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <label className="min-h-[44px] flex-1 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-center cursor-pointer flex items-center justify-center gap-1.5">
+                          <Icons.Upload className="w-4 h-4" /> Upload Navbar Logo
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              compressImageFile(file, 500, (dataUrl) => {
+                                setBranding({ ...branding, logoDataUrl: dataUrl });
+                                showToast('Updated Navbar & Footer Brand Icon!');
+                              });
+                            }}
+                          />
+                        </label>
+                        {branding.logoDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBranding({ ...branding, logoDataUrl: '' });
+                              showToast('Restored default Constellation icon.', 'info');
+                            }}
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-500/20 text-rose-300 font-bold"
+                          >
+                            Reset Default
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <label className="font-bold block mb-1">Contact & Accessibility Email</label>
-                      <input
-                        type="email"
-                        value={branding.contactEmail || 'dsim@copperisd.org'}
-                        onChange={(e) => setBranding({ ...branding, contactEmail: e.target.value })}
-                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="font-bold block mb-1">Overall Event Headcount Cap</label>
-                      <input
-                        type="number"
-                        value={branding.overallCapacity}
-                        onChange={(e) =>
-                          setBranding({ ...branding, overallCapacity: Number(e.target.value || 300) })
-                        }
-                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
-                      />
+                  </div>
+
+                  {/* Conference Settings */}
+                  <div className={`${cardClass} rounded-2xl p-6 space-y-4 text-xs`}>
+                    <h2 className="text-base font-extrabold">Conference Titles, Date & Capacity</h2>
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="font-bold block mb-1">Conference Title</label>
+                        <input
+                          type="text"
+                          value={branding.title}
+                          onChange={(e) => setBranding({ ...branding, title: e.target.value })}
+                          className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="font-bold block mb-1">Event Date</label>
+                        <input
+                          type="text"
+                          value={branding.dateDisplay}
+                          onChange={(e) => setBranding({ ...branding, dateDisplay: e.target.value })}
+                          className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="font-bold block mb-1">Contact & Accessibility Email</label>
+                        <input
+                          type="email"
+                          value={branding.contactEmail || 'dsim@copperisd.org'}
+                          onChange={(e) => setBranding({ ...branding, contactEmail: e.target.value })}
+                          className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="font-bold block mb-1">Overall Event Headcount Cap</label>
+                        <input
+                          type="number"
+                          value={branding.overallCapacity}
+                          onChange={(e) =>
+                            setBranding({ ...branding, overallCapacity: Number(e.target.value || 300) })
+                          }
+                          className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-slate-950 border border-indigo-400/30 text-white"
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -6835,6 +7003,20 @@
     // ============================================================================
     // UTILITY HELPERS & LOCK-PROTECTED APPS SCRIPT GENERATOR
     // ============================================================================
+
+    function getTimeSlotStartMinutes(timeSlot) {
+      if (!timeSlot || typeof timeSlot !== 'string') return 9999;
+      const startPart = timeSlot.split('-')[0].trim();
+      const match = startPart.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+      if (!match) return 9999;
+      let hours = parseInt(match[1], 10);
+      const minutes = parseInt(match[2], 10) || 0;
+      const meridiem = (match[3] || '').toUpperCase();
+      if (meridiem === 'PM' && hours !== 12) hours += 12;
+      if (meridiem === 'AM' && hours === 12) hours = 0;
+      if (!meridiem && hours >= 1 && hours <= 6) hours += 12;
+      return hours * 60 + minutes;
+    }
 
     function decodeGoogleCredentialJwt(token) {
       if (!token || typeof token !== 'string') return null;
