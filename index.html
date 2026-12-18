@@ -1436,7 +1436,8 @@
       const pushStateToGoogleSheets = async (
         targetUrl = sheetsWebAppUrl,
         silent = false,
-        stateOverrides = {}
+        stateOverrides = {},
+        onlyTabNames = null
       ) => {
         const cleanUrl = (targetUrl || '').trim();
         if (!cleanUrl) return false;
@@ -1457,13 +1458,26 @@
           updatedAt: new Date().toISOString()
         };
 
+        const fullTabsPayload = buildTabularSheetsPayload(stateSnapshot);
+        const tabsToSend =
+          Array.isArray(onlyTabNames) && onlyTabNames.length > 0
+            ? onlyTabNames.reduce((acc, tabName) => {
+                if (fullTabsPayload[tabName]) {
+                  acc[tabName] = fullTabsPayload[tabName];
+                }
+                return acc;
+              }, {})
+            : fullTabsPayload;
+
         try {
           const res = await fetch(cleanUrl, {
             method: 'POST',
+            redirect: 'follow',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
               action: 'syncAllTabs',
-              tabs: buildTabularSheetsPayload(stateSnapshot)
+              mergeProtectedTabs: true,
+              tabs: tabsToSend
             })
           });
           const data = await res.json();
@@ -1480,7 +1494,7 @@
               setSheetsNotebookUrl(data.spreadsheetUrl);
             }
             if (!silent) {
-              showToast('Synced all normalized tabs to your CCISD Master Google Sheet!');
+              showToast('Synced tabs safely to your CCISD Master Google Sheet!');
             }
             return true;
           }
@@ -5700,9 +5714,12 @@
                           };
                           const nextAnnouncements = [created, ...announcements];
                           setAnnouncements(nextAnnouncements);
-                          onPushGoogleSheets(sheetsWebAppUrl, true, {
-                            announcements: nextAnnouncements
-                          });
+                          onPushGoogleSheets(
+                            sheetsWebAppUrl,
+                            true,
+                            { announcements: nextAnnouncements },
+                            ['Announcements']
+                          );
                           setNewAnn({
                             title: '',
                             message: '',
@@ -5760,9 +5777,12 @@
                                   item.id === a.id ? { ...item, urgent: !item.urgent } : item
                                 );
                                 setAnnouncements(nextAnnouncements);
-                                onPushGoogleSheets(sheetsWebAppUrl, true, {
-                                  announcements: nextAnnouncements
-                                });
+                                onPushGoogleSheets(
+                                  sheetsWebAppUrl,
+                                  true,
+                                  { announcements: nextAnnouncements },
+                                  ['Announcements']
+                                );
                                 showToast(
                                   a.urgent
                                     ? 'Unpinned from Urgent Alert Bar & synced.'
@@ -5781,9 +5801,12 @@
                                   (item) => item.id !== a.id
                                 );
                                 setAnnouncements(nextAnnouncements);
-                                onPushGoogleSheets(sheetsWebAppUrl, true, {
-                                  announcements: nextAnnouncements
-                                });
+                                onPushGoogleSheets(
+                                  sheetsWebAppUrl,
+                                  true,
+                                  { announcements: nextAnnouncements },
+                                  ['Announcements']
+                                );
                                 showToast('Deleted announcement & synced to Google Sheets.', 'info');
                               }}
                               className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-400/30 flex items-center justify-center"
@@ -7477,19 +7500,48 @@
         '    }',
         '    var tabs = body.tabs || {};',
         '    var tabNames = Object.keys(tabs);',
+        '    var mergeTabMap = {',
+        '      Users_Roster: function(r) { return String(r[2] || r[0] || "").trim().toLowerCase(); },',
+        '      Session_RSVPs: function(r) { return String(r[1] || r[7] || "").trim().toLowerCase() + "::" + String(r[8] || r[4] || "").trim().toLowerCase(); },',
+        '      Session_CheckIns: function(r) { return String(r[0] || "").trim().toLowerCase() || (String(r[3] || "").trim().toLowerCase() + "::" + String(r[6] || "").trim().toLowerCase()); }',
+        '    };',
         '    for (var t = 0; t < tabNames.length; t++) {',
         '      var name = tabNames[t];',
         '      var sheet = ss.getSheetByName(name) || ss.insertSheet(name);',
         '      var headers = tabs[name].headers || TAB_SPEC[name] || [];',
         '      var tRows = tabs[name].rows || [];',
-        '      sheet.clearContents();',
-        '      if (headers.length > 0) {',
-        '        sheet.getRange(1, 1, 1, headers.length).setValues([headers])',
-        '          .setBackground("#0a142f").setFontColor("#fde047").setFontWeight("bold");',
-        '        sheet.setFrozenRows(1);',
-        '      }',
-        '      if (tRows.length > 0 && headers.length > 0) {',
-        '        sheet.getRange(2, 1, tRows.length, headers.length).setValues(tRows);',
+        '      if (mergeTabMap[name]) {',
+        '        if (headers.length > 0 && sheet.getLastRow() === 0) {',
+        '          sheet.getRange(1, 1, 1, headers.length).setValues([headers])',
+        '            .setBackground("#0a142f").setFontColor("#fde047").setFontWeight("bold");',
+        '          sheet.setFrozenRows(1);',
+        '        }',
+        '        var keyFn = mergeTabMap[name];',
+        '        var existingRows = sheet.getLastRow() >= 2 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues() : [];',
+        '        var rowIndexByKey = {};',
+        '        for (var er = 0; er < existingRows.length; er++) {',
+        '          var ek = keyFn(existingRows[er]);',
+        '          if (ek) { rowIndexByKey[ek] = er + 2; }',
+        '        }',
+        '        for (var nr = 0; nr < tRows.length; nr++) {',
+        '          var incomingRow = tRows[nr];',
+        '          var nk = keyFn(incomingRow);',
+        '          if (nk && rowIndexByKey[nk]) {',
+        '            sheet.getRange(rowIndexByKey[nk], 1, 1, headers.length).setValues([incomingRow]);',
+        '          } else {',
+        '            sheet.appendRow(incomingRow);',
+        '          }',
+        '        }',
+        '      } else {',
+        '        sheet.clearContents();',
+        '        if (headers.length > 0) {',
+        '          sheet.getRange(1, 1, 1, headers.length).setValues([headers])',
+        '            .setBackground("#0a142f").setFontColor("#fde047").setFontWeight("bold");',
+        '          sheet.setFrozenRows(1);',
+        '        }',
+        '        if (tRows.length > 0 && headers.length > 0) {',
+        '          sheet.getRange(2, 1, tRows.length, headers.length).setValues(tRows);',
+        '        }',
         '      }',
         '    }',
         '    return ContentService.createTextOutput(JSON.stringify({',
