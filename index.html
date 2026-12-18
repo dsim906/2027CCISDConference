@@ -1433,10 +1433,58 @@
         }
       };
 
+      const fetchLiveUserFromSheets = async (cleanEmail) => {
+        const cleanUrl = (sheetsWebAppUrl || '').trim();
+        if (!cleanUrl || !cleanEmail) return null;
+        try {
+          const separator = cleanUrl.includes('?') ? '&' : '?';
+          const res = await fetch(`${cleanUrl}${separator}t=${Date.now()}`, {
+            method: 'GET'
+          });
+          const data = await res.json();
+          if (data && data.ok && data.tabRows) {
+            mergeGoogleSheetTabRows(data.tabRows);
+            const rosterRows = data.tabRows.Users_Roster || [];
+            const matchedRow = rosterRows.find(
+              (r) => String(r[2] || '').trim().toLowerCase() === cleanEmail
+            );
+            if (matchedRow) {
+              const isPrimaryAdmin = cleanEmail === PRIMARY_ADMIN_EMAIL;
+              return {
+                id: String(matchedRow[0] || `usr-sheet-${Date.now()}`).trim(),
+                name: String(matchedRow[1] || cleanEmail.split('@')[0] || 'Educator').trim(),
+                email: cleanEmail,
+                role: isPrimaryAdmin
+                  ? 'admin'
+                  : String(matchedRow[3] || 'attendee').trim().toLowerCase() === 'admin'
+                  ? 'admin'
+                  : 'attendee',
+                district: String(matchedRow[4] || 'Copper Country ISD').trim(),
+                status:
+                  String(matchedRow[5] || 'confirmed').trim().toLowerCase() === 'waitlisted'
+                    ? 'waitlisted'
+                    : 'confirmed',
+                authProvider: 'google.com',
+                googleUid: `google-${cleanEmail}`,
+                photoURL: '',
+                googleVerified: true,
+                registeredAt: String(matchedRow[9] || new Date().toISOString()).trim(),
+                customResponses: {
+                  ...(matchedRow[6] ? { jobRole: String(matchedRow[6]).trim() } : {}),
+                  ...(matchedRow[7] ? { picNumber: String(matchedRow[7]).trim() } : {}),
+                  ...(matchedRow[8] ? { dietary: String(matchedRow[8]).trim() } : {})
+                }
+              };
+            }
+          }
+        } catch (_) {}
+        return null;
+      };
+
       const pushStateToGoogleSheets = async (
         targetUrl = sheetsWebAppUrl,
         silent = false,
-        stateOverrides = {},
+        stateOverride = null,
         onlyTabNames = null
       ) => {
         const cleanUrl = (targetUrl || '').trim();
@@ -1444,18 +1492,14 @@
 
         setSheetsSyncStatus('syncing');
         const stateSnapshot = {
-          branding,
-          sessionTracks,
-          formFields,
-          sessions,
           users,
+          sessions,
           rsvps,
           checkins,
+          sessionTracks,
           announcements,
-          eventGuide,
           engagement,
-          ...stateOverrides,
-          updatedAt: new Date().toISOString()
+          ...(stateOverride || {})
         };
 
         const fullTabsPayload = buildTabularSheetsPayload(stateSnapshot);
@@ -1607,7 +1651,7 @@
       const currentGoogleUserRecord = useMemo(() => {
         if (!googleSession?.email) return null;
         const targetEmail = googleSession.email.trim().toLowerCase();
-        return users.find((u) => u.email.toLowerCase() === targetEmail) || null;
+        return users.find((u) => (u.email || '').trim().toLowerCase() === targetEmail) || null;
       }, [users, googleSession]);
 
       const currentAttendee = currentGoogleUserRecord;
@@ -1692,14 +1736,13 @@
         if (targetPortal === 'admin') {
           if (currentAdmin) {
             setActivePortal('admin');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
           } else {
             setGoogleAuthModalMode('admin');
           }
         }
       };
 
-      const handleGoogleAuthSuccess = (googleProfile, mode = 'attendee') => {
+      const handleGoogleAuthSuccess = async (googleProfile, mode = 'attendee') => {
         const cleanEmail = (googleProfile.email || '').trim().toLowerCase();
         if (!cleanEmail) {
           showToast('A valid email address is required.', 'error');
@@ -1732,7 +1775,23 @@
           authProvider: googleProfile.authProvider || 'google.com'
         };
 
-        const existingUser = users.find((u) => u.email.toLowerCase() === cleanEmail);
+        let existingUser = users.find(
+          (u) => (u.email || '').trim().toLowerCase() === cleanEmail
+        );
+
+        // If not found in local memory yet, double-check the live Google Sheet before showing registration
+        if (!existingUser && sheetsWebAppUrl) {
+          const liveUser = await fetchLiveUserFromSheets(cleanEmail);
+          if (liveUser) {
+            existingUser = liveUser;
+            setUsers((prev) => {
+              const alreadyIn = prev.some(
+                (u) => (u.email || '').trim().toLowerCase() === cleanEmail
+              );
+              return alreadyIn ? prev : [...prev, liveUser];
+            });
+          }
+        }
 
         if (existingUser) {
           const resolvedRole = isPrimaryAdminEmail ? 'admin' : existingUser.role;
@@ -1743,7 +1802,7 @@
 
           setUsers((prev) =>
             prev.map((u) =>
-              u.id === existingUser.id
+              (u.email || '').trim().toLowerCase() === cleanEmail || u.id === existingUser.id
                 ? {
                     ...u,
                     name: resolvedName,
@@ -6364,6 +6423,11 @@
     }) {
       const isAdminMode = mode === 'admin';
       const googleBtnRef = useRef(null);
+      const onAuthenticatedRef = useRef(onAuthenticated);
+
+      useEffect(() => {
+        onAuthenticatedRef.current = onAuthenticated;
+      }, [onAuthenticated]);
 
       useEffect(() => {
         if (!googleClientId || !window.google?.accounts?.id || !googleBtnRef.current) return;
@@ -6373,7 +6437,7 @@
             callback: (resp) => {
               const payload = decodeGoogleCredentialJwt(resp?.credential);
               if (payload?.email) {
-                onAuthenticated(
+                onAuthenticatedRef.current(
                   {
                     uid: payload.sub || `google-${Date.now()}`,
                     email: payload.email,
@@ -6394,7 +6458,7 @@
             text: 'continue_with'
           });
         } catch (_) {}
-      }, [googleClientId, mode, onAuthenticated]);
+      }, [googleClientId, mode]);
 
       return (
         <div
