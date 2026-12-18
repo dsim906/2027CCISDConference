@@ -1580,6 +1580,17 @@
         return () => document.removeEventListener('visibilitychange', handleVisibility);
       }, [sheetsWebAppUrl]);
 
+      // Automatically poll Google Sheets every 30 seconds while the tab is visible & online
+      useEffect(() => {
+        if (!sheetsWebAppUrl || !sheetsAutoSync || isOfflineMode) return undefined;
+        const intervalId = setInterval(() => {
+          if (document.visibilityState === 'visible') {
+            pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+          }
+        }, 30000);
+        return () => clearInterval(intervalId);
+      }, [sheetsWebAppUrl, sheetsAutoSync, isOfflineMode]);
+
       const handleSaveSheetsUrl = async (newUrl) => {
         const clean = (newUrl || '').trim();
         setSheetsWebAppUrl(clean);
@@ -6309,9 +6320,6 @@
       onClose
     }) {
       const isAdminMode = mode === 'admin';
-      const [showDistrictFallback, setShowDistrictFallback] = useState(false);
-      const [customEmail, setCustomEmail] = useState('');
-      const [customName, setCustomName] = useState('');
       const googleBtnRef = useRef(null);
 
       useEffect(() => {
@@ -6345,10 +6353,6 @@
         } catch (_) {}
       }, [googleClientId, mode, onAuthenticated]);
 
-      const previewAccounts = useMemo(() => {
-        return isAdminMode ? users.filter((u) => u.role === 'admin') : users;
-      }, [users, isAdminMode]);
-
       return (
         <div
           role="dialog"
@@ -6381,110 +6385,7 @@
             </div>
 
             {/* Official Google Sign-In Button */}
-            <div ref={googleBtnRef} className="flex justify-center min-h-[44px]" />
-
-            {/* Quick Account Switcher for Preview & Testing */}
-            <div className="space-y-2">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                {isAdminMode ? 'Authorized CCISD Admin Account' : 'Quick Test Accounts'}
-              </div>
-              <div className="divide-y divide-slate-200 border border-slate-200 rounded-2xl overflow-hidden max-h-48 overflow-y-auto">
-                {previewAccounts.map((acc) => (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    onClick={() =>
-                      onAuthenticated(
-                        {
-                          uid: acc.googleUid || `google-${acc.id}`,
-                          email: acc.email,
-                          displayName: acc.name,
-                          photoURL: acc.photoURL || '',
-                          authProvider: 'google.com'
-                        },
-                        mode
-                      )
-                    }
-                    className="min-h-[48px] w-full px-3.5 py-2.5 bg-white hover:bg-slate-50 transition flex items-center gap-3 text-left"
-                  >
-                    <GoogleUserAvatar user={acc} size={34} showGoogleBadge={false} />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-extrabold text-slate-950 truncate">
-                        {acc.name}{' '}
-                        {currentGoogleEmail?.toLowerCase() === acc.email.toLowerCase() && '(Active)'}
-                      </div>
-                      <div className="text-xs text-slate-600 truncate">{acc.email}</div>
-                    </div>
-                    <Icons.ChevronRight className="w-4 h-4 text-slate-400" />
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Non-Google District Email / Staffed Help Desk Alternative */}
-            <button
-              type="button"
-              onClick={() => setShowDistrictFallback((prev) => !prev)}
-              className="min-h-[44px] w-full px-3.5 py-2.5 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-extrabold flex items-center justify-center gap-2 border border-slate-300"
-            >
-              <Icons.UserPlus className="w-4 h-4" />
-              District Email / Staffed Help Desk Sign-In (No Google Account)
-            </button>
-
-            {showDistrictFallback && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!customEmail.trim()) return;
-                  onAuthenticated(
-                    {
-                      uid: `district-${Date.now()}`,
-                      email: customEmail.trim().toLowerCase(),
-                      displayName: customName.trim(),
-                      photoURL: '',
-                      authProvider: 'district-email'
-                    },
-                    mode
-                  );
-                }}
-                className="p-4 rounded-2xl bg-slate-50 border border-slate-300 space-y-3 text-xs"
-              >
-                <div className="space-y-1">
-                  <label htmlFor="alt-dist-email" className="font-bold text-slate-800 block">
-                    District or Educator Email *
-                  </label>
-                  <input
-                    id="alt-dist-email"
-                    type="email"
-                    required
-                    value={customEmail}
-                    onChange={(e) => setCustomEmail(e.target.value)}
-                    placeholder="name@district.k12.mi.us"
-                    className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-950"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="alt-dist-name" className="font-bold text-slate-800 block">
-                    Full Name *
-                  </label>
-                  <input
-                    id="alt-dist-name"
-                    type="text"
-                    required
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    placeholder="Jane Virtanen"
-                    className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-950"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="min-h-[44px] w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold"
-                >
-                  Continue with District Email
-                </button>
-              </form>
-            )}
+            <div ref={googleBtnRef} className="flex justify-center min-h-[44px] py-2" />
 
             <p className="text-[11px] text-slate-600 leading-relaxed">
               <strong>Privacy Notice:</strong> We store your name, email, school district, session choices, and attendance timestamps solely for CCISD conference coordination and SCECH tracking. Only you and authorized CCISD event administrators can view your full profile.
