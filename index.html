@@ -1504,6 +1504,7 @@
         try {
           const res = await fetch(cleanUrl, {
             method: 'POST',
+            redirect: 'follow',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
               action: actionType,
@@ -1511,7 +1512,18 @@
               ...transactionBody
             })
           });
-          const data = await res.json();
+          const rawText = await res.text();
+          let data = null;
+          try {
+            data = JSON.parse(rawText);
+          } catch (_) {
+            console.error('Google Sheets returned non-JSON response:', rawText.slice(0, 300));
+            setSheetsSyncStatus('error');
+            return {
+              ok: false,
+              error: `Unexpected response from Apps Script (HTTP ${res.status}). Check that Web App access is set to "Anyone".`
+            };
+          }
           if (data && data.ok) {
             setSheetsSyncStatus('connected');
             setLastSheetsSyncAt(
@@ -1523,18 +1535,35 @@
             );
             return data;
           }
+          setSheetsSyncStatus('error');
           return { ok: false, error: data?.error || 'Server rejected reservation update.' };
         } catch (err) {
+          console.error('Google Sheets transaction error:', err);
           setSheetsSyncStatus('error');
-          return { ok: false, networkError: true, error: 'Could not confirm. Check status.' };
+          return {
+            ok: false,
+            networkError: true,
+            error: err?.message || 'Could not confirm. Check connection and Web App deployment.'
+          };
         }
       };
 
-      // Initial pull from Google Sheets on page load
+      // Initial pull from Google Sheets on page load + refresh when returning to tab
       useEffect(() => {
         if (!sheetsWebAppUrl || hasLoadedInitialSheetRef.current) return;
         hasLoadedInitialSheetRef.current = true;
         pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+      }, [sheetsWebAppUrl]);
+
+      useEffect(() => {
+        if (!sheetsWebAppUrl) return undefined;
+        const handleVisibility = () => {
+          if (document.visibilityState === 'visible') {
+            pullStateFromGoogleSheets(sheetsWebAppUrl, true);
+          }
+        };
+        document.addEventListener('visibilitychange', handleVisibility);
+        return () => document.removeEventListener('visibilitychange', handleVisibility);
       }, [sheetsWebAppUrl]);
 
       const handleSaveSheetsUrl = async (newUrl) => {
@@ -1783,8 +1812,17 @@
 
         const txResult = await sendAtomicSheetTransaction('upsertUser', { user: newUser });
         if (!txResult.ok) {
-          showToast('Could not confirm registration. Check connection and try again.', 'error');
+          showToast(
+            `Could not confirm registration with Google Sheets: ${txResult.error || 'Check connection and try again.'}`,
+            'error'
+          );
           return;
+        }
+        if (txResult.action !== 'upsertUser' && !txResult.duplicate && !txResult.localOnly) {
+          showToast(
+            'Warning: Your deployed Google Apps Script responded, but did not confirm action "upsertUser". Please redeploy the latest Apps Script as a New version.',
+            'warning'
+          );
         }
 
         setUsers((prev) => [...prev, newUser]);
@@ -5984,16 +6022,60 @@
                       <p className="opacity-80">
                         Copy this updated Apps Script into <strong>script.google.com</strong> (Deploy → Manage deployments → Edit → New version) to enable server-side `LockService` seat checks and normalized multi-tab storage.
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          copyTextSafely(buildAutoProvisionAppsScript());
-                          showToast('Copied Lock-Protected Two-Way Apps Script!');
-                        }}
-                        className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-400 text-slate-950 font-extrabold"
-                      >
-                        Copy Two-Way Apps Script
-                      </button>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            copyTextSafely(buildAutoProvisionAppsScript());
+                            showToast('Copied Lock-Protected Two-Way Apps Script!');
+                          }}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-400 text-slate-950 font-extrabold"
+                        >
+                          Copy Two-Way Apps Script
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const testEmail = 'sync-check@copperisd.org';
+                            try {
+                              const res = await fetch(sheetsWebAppUrl, {
+                                method: 'POST',
+                                redirect: 'follow',
+                                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                                body: JSON.stringify({
+                                  action: 'upsertUser',
+                                  requestId: `diag-${Date.now()}`,
+                                  user: {
+                                    id: 'usr-sync-diagnostic',
+                                    name: 'Sync Diagnostic Test',
+                                    email: testEmail,
+                                    role: 'attendee',
+                                    district: 'Copper Country ISD',
+                                    status: 'confirmed',
+                                    registeredAt: new Date().toISOString(),
+                                    customResponses: {}
+                                  }
+                                })
+                              });
+                              const text = await res.text();
+                              const json = JSON.parse(text);
+                              if (json.ok && json.action === 'upsertUser') {
+                                showToast('Success! Live Apps Script supports upsertUser and wrote to Users_Roster.');
+                              } else {
+                                showToast(
+                                  `Apps Script responded (${text.slice(0, 80)}), but is missing upsertUser. Redeploy as a New version in script.google.com.`,
+                                  'warning'
+                                );
+                              }
+                            } catch (err) {
+                              showToast(`Sync test failed: ${err?.message || 'Check Web App access ("Anyone").'}`, 'error');
+                            }
+                          }}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-300 text-slate-950 font-extrabold"
+                        >
+                          Test Live upsertUser Sync
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
