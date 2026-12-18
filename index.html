@@ -1910,6 +1910,42 @@
         showToast(`Deleted ${userToDelete.email} from the site and Google Sheet.`, 'info');
       };
 
+      const handleAdminAddUser = async (newUserData) => {
+        const cleanEmail = (newUserData.email || '').trim().toLowerCase();
+        const cleanName = (newUserData.name || '').trim();
+        if (!cleanName || !cleanEmail) {
+          showToast('Name and Email are required.', 'error');
+          return false;
+        }
+        if (users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+          showToast(`An account with ${cleanEmail} already exists in the roster.`, 'warning');
+          return false;
+        }
+        const created = {
+          id: `usr-${Date.now()}`,
+          name: cleanName,
+          email: cleanEmail,
+          role: newUserData.role || 'attendee',
+          district: newUserData.district || CCISD_DISTRICTS[0],
+          authProvider: 'google.com',
+          googleVerified: false,
+          status: 'confirmed',
+          registeredAt: new Date().toISOString(),
+          customResponses: {}
+        };
+        const tx = await sendAtomicSheetTransaction('upsertUser', { user: created });
+        if (!tx.ok) {
+          showToast(
+            `Could not save ${created.email} to Google Sheets: ${tx.error || 'Check connection and try again.'}`,
+            'error'
+          );
+          return false;
+        }
+        setUsers((prev) => [...prev, created]);
+        showToast(`Added ${created.email} (${created.role}) and synced to Google Sheets.`);
+        return true;
+      };
+
       const handleSignOutGoogle = () => {
         try {
           if (window.google?.accounts?.id?.disableAutoSelect) {
@@ -2687,6 +2723,7 @@
                   setRsvps={setRsvps}
                   onAdminAssignSession={handleAdminAssignSession}
                   onAdminRemoveSessionAssignment={handleAdminRemoveSessionAssignment}
+                  onAddUser={handleAdminAddUser}
                   onDeleteUser={handleDeleteUser}
                   checkins={checkins}
                   setCheckins={setCheckins}
@@ -4597,6 +4634,7 @@
       setRsvps,
       onAdminAssignSession,
       onAdminRemoveSessionAssignment,
+      onAddUser,
       onDeleteUser,
       checkins,
       setCheckins,
@@ -4628,6 +4666,7 @@
         district: CCISD_DISTRICTS[0],
         role: 'attendee'
       });
+      const [isAddingUser, setIsAddingUser] = useState(false);
       const [newTrackInput, setNewTrackInput] = useState('');
       const [assignUserId, setAssignUserId] = useState(users[0]?.id || '');
       const [assignSessionId, setAssignSessionId] = useState(sessions[0]?.id || '');
@@ -4939,30 +4978,18 @@
                       </select>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (!newUserForm.name.trim() || !newUserForm.email.trim()) {
-                            showToast('Name and Email are required.', 'error');
-                            return;
+                        disabled={isAddingUser}
+                        onClick={async () => {
+                          setIsAddingUser(true);
+                          const ok = await onAddUser(newUserForm);
+                          setIsAddingUser(false);
+                          if (ok) {
+                            setNewUserForm({ ...newUserForm, name: '', email: '' });
                           }
-                          const created = {
-                            id: `usr-${Date.now()}`,
-                            name: newUserForm.name.trim(),
-                            email: newUserForm.email.trim().toLowerCase(),
-                            role: newUserForm.role,
-                            district: newUserForm.district,
-                            authProvider: 'google.com',
-                            googleVerified: false,
-                            status: 'confirmed',
-                            registeredAt: new Date().toISOString(),
-                            customResponses: {}
-                          };
-                          setUsers((prev) => [...prev, created]);
-                          setNewUserForm({ ...newUserForm, name: '', email: '' });
-                          showToast(`Added ${created.email} to roster.`);
                         }}
-                        className="min-h-[44px] px-3 py-2 rounded-xl bg-amber-400 text-slate-950 font-extrabold"
+                        className="min-h-[44px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-extrabold"
                       >
-                        + Add User
+                        {isAddingUser ? 'Saving...' : '+ Add User'}
                       </button>
                     </div>
                   </div>
