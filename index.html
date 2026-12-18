@@ -11,7 +11,7 @@
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <!-- Babel Standalone for JSX -->
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <!-- Google Identity Services (optional live OAuth popup when Client ID is configured) -->
+  <!-- Google Identity Services (live OAuth popup when Client ID is configured) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <style>
     @media print {
@@ -19,6 +19,12 @@
       body { background: #ffffff !important; color: #0f172a !important; }
     }
     html { scroll-behavior: smooth; }
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.35; transform: scale(1); }
+      50% { opacity: 1; transform: scale(1.2); }
+    }
+    .star-twinkle { animation: twinkle 4s ease-in-out infinite; }
+    .star-twinkle-delayed { animation: twinkle 5.5s ease-in-out 1.8s infinite; }
   </style>
 </head>
 <body class="bg-[#0a142f] text-slate-50 antialiased selection:bg-amber-300 selection:text-slate-950">
@@ -43,15 +49,32 @@
     const SECONDARY_ADMIN_EMAILS = ['kkalcich@ccisd.org'];
 
     /**
+     * Strips invisible formatting characters (\u00A0, \u200B-\u200D, \uFEFF) and trims.
+     */
+    function cleanText(value) {
+      return String(value ?? '')
+        .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+        .trim();
+    }
+
+    /**
      * Normalizes email addresses for reliable matching across Google Sign-In
      * and Google Sheets rows by stripping non-breaking spaces (\u00A0),
      * zero-width characters (\u200B-\u200D, \uFEFF), trimming, and lowercasing.
      */
     function normalizeEmail(value) {
-      return String(value || '')
+      return String(value ?? '')
         .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, '')
         .trim()
         .toLowerCase();
+    }
+
+    /**
+     * Checks whether a role string represents administrative access.
+     */
+    function isAdminRoleValue(value) {
+      const r = cleanText(value).toLowerCase();
+      return r === 'admin' || r === 'administrator' || r === 'co-admin' || r === 'superadmin';
     }
 
     /**
@@ -59,6 +82,7 @@
      */
     function isSeededAdminEmail(email) {
       const clean = normalizeEmail(email);
+      if (!clean) return false;
       return (
         clean === normalizeEmail(PRIMARY_ADMIN_EMAIL) ||
         SECONDARY_ADMIN_EMAILS.some((e) => normalizeEmail(e) === clean)
@@ -66,20 +90,122 @@
     }
 
     /**
-     * Extracts an email from a Users_Roster row even if columns were shifted.
-     * Prefers column C (index 2), then scans the rest of the row for an email pattern.
+     * Finds the email address and its column index in a Users_Roster row,
+     * even if columns were shifted in the spreadsheet.
      */
-    function findEmailInRosterRow(row) {
-      if (!Array.isArray(row)) return '';
+    function locateEmailInRosterRow(row) {
+      if (!Array.isArray(row)) return { email: '', index: -1 };
       const colC = normalizeEmail(row[2]);
-      if (colC && colC.includes('@')) return colC;
+      if (colC && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(colC)) {
+        return { email: colC, index: 2 };
+      }
       for (let i = 0; i < row.length; i += 1) {
         const candidate = normalizeEmail(row[i]);
         if (candidate && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) {
-          return candidate;
+          return { email: candidate, index: i };
         }
       }
-      return '';
+      return { email: '', index: -1 };
+    }
+
+    function findEmailInRosterRow(row) {
+      return locateEmailInRosterRow(row).email;
+    }
+
+    /**
+     * Parses a Users_Roster row into a normalized user object, accounting for
+     * shifted columns, role variations, and seeded admin protection.
+     */
+    function parseRosterUserRow(row, prev = {}) {
+      const { email, index: emailIdx } = locateEmailInRosterRow(row);
+      if (!email) return null;
+
+      const offset = emailIdx >= 0 ? emailIdx - 2 : 0;
+      const getCell = (stdIdx) => {
+        const shiftedIdx = stdIdx + offset;
+        if (shiftedIdx >= 0 && shiftedIdx < row.length && row[shiftedIdx] !== undefined && row[shiftedIdx] !== '') {
+          return row[shiftedIdx];
+        }
+        return row[stdIdx];
+      };
+
+      const rawId = cleanText(offset === 0 ? row[0] : getCell(0));
+      const rawName = cleanText(getCell(1));
+      const rawRole = cleanText(getCell(3));
+      const rawDistrict = cleanText(getCell(4));
+      const rawStatus = cleanText(getCell(5));
+      const rawRegisteredAt = cleanText(getCell(6));
+      const rawCustom = getCell(7);
+
+      // Also scan row cells if role was shifted unexpectedly
+      const detectedAdminInRow =
+        isAdminRoleValue(rawRole) ||
+        row.some((cell, idx) => idx !== emailIdx && isAdminRoleValue(cell));
+
+      let customResponses = prev.customResponses || {};
+      if (rawCustom) {
+        try {
+          const parsed = typeof rawCustom === 'string' ? JSON.parse(rawCustom) : rawCustom;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            customResponses = parsed;
+          }
+        } catch (_) {}
+      }
+
+      const resolvedRole = isSeededAdminEmail(email)
+        ? 'admin'
+        : detectedAdminInRow
+        ? 'admin'
+        : isAdminRoleValue(prev.role) && !rawRole
+        ? 'admin'
+        : 'attendee';
+
+      return {
+        ...prev,
+        id: rawId && !rawId.includes('@') ? rawId : prev.id || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: rawName && !rawName.includes('@') ? rawName : prev.name || email.split('@')[0],
+        email,
+        role: resolvedRole,
+        district: rawDistrict || prev.district || 'Copper Country ISD',
+        status: (rawStatus || prev.status || 'confirmed').toLowerCase(),
+        registeredAt: rawRegisteredAt || prev.registeredAt || new Date().toISOString(),
+        authProvider: prev.authProvider || 'google.com',
+        googleVerified: true,
+        customResponses
+      };
+    }
+
+    /**
+     * Extracts rows array from any Apps Script tab payload structure.
+     */
+    function extractTabRows(data, tabName) {
+      const tabObj = data?.tabs?.[tabName] ?? data?.data?.[tabName] ?? data?.[tabName];
+      if (!tabObj) return null;
+      if (Array.isArray(tabObj)) return tabObj;
+      if (Array.isArray(tabObj.rows)) return tabObj.rows;
+      if (Array.isArray(tabObj.values)) return tabObj.values;
+      return null;
+    }
+
+    /**
+     * Recovers saved settings across current or older localStorage keys.
+     */
+    function readSettingWithMigration(primaryKey, fallbackSubstrings, defaultVal) {
+      try {
+        const direct = localStorage.getItem(primaryKey);
+        if (direct && direct.trim()) return direct.trim();
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i) || '';
+          if (
+            k.startsWith('ccisd_') &&
+            fallbackSubstrings.some((sub) => k.toLowerCase().includes(sub))
+          ) {
+            const val = localStorage.getItem(k);
+            if (val && val.trim()) return val.trim();
+          }
+        }
+      } catch (_) {}
+      return defaultVal;
     }
 
     const CCISD_DISTRICTS = [
@@ -352,6 +478,17 @@ function normEmail_(v) {
   return String(v || "").replace(/[\\u00A0\\u200B-\\u200D\\uFEFF]/g, "").trim().toLowerCase();
 }
 
+function findRowEmail_(row) {
+  if (!row || !row.length) return "";
+  var c = normEmail_(row[2]);
+  if (c && c.indexOf("@") > 0) return c;
+  for (var i = 0; i < row.length; i++) {
+    var cand = normEmail_(row[i]);
+    if (cand && /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(cand)) return cand;
+  }
+  return "";
+}
+
 function doGet(e) {
   var ss = getOrCreateSpreadsheet_();
   var tabs = {};
@@ -385,12 +522,12 @@ function doPost(e) {
       if (!email) throw new Error("Missing email for upsertUser");
       var sh = ss.getSheetByName("Users_Roster");
       var lastRow = sh.getLastRow();
-      var rows = lastRow >= 2 ? sh.getRange(2, 1, lastRow - 1, 8).getValues() : [];
+      var rows = lastRow >= 2 ? sh.getRange(2, 1, lastRow - 1, Math.max(8, sh.getLastColumn())).getValues() : [];
       var rowVals = [
         u.id || ("usr-" + Date.now()),
         u.name || email.split("@")[0],
         email,
-        (String(u.role || "attendee").toLowerCase() === "admin") ? "admin" : "attendee",
+        (String(u.role || "attendee").toLowerCase().indexOf("admin") >= 0) ? "admin" : "attendee",
         u.district || "Copper Country ISD",
         u.status || "confirmed",
         u.registeredAt || new Date().toISOString(),
@@ -398,7 +535,7 @@ function doPost(e) {
       ];
       var foundIdx = -1;
       for (var i = 0; i < rows.length; i++) {
-        if (normEmail_(rows[i][2]) === email) { foundIdx = i + 2; break; }
+        if (findRowEmail_(rows[i]) === email) { foundIdx = i + 2; break; }
       }
       if (foundIdx >= 2) sh.getRange(foundIdx, 1, 1, 8).setValues([rowVals]);
       else sh.appendRow(rowVals);
@@ -411,8 +548,8 @@ function doPost(e) {
       var targetId = String(body.userId || "").trim();
       var uSheet = ss.getSheetByName("Users_Roster");
       for (var r = uSheet.getLastRow(); r >= 2; r--) {
-        var vals = uSheet.getRange(r, 1, 1, 3).getValues()[0];
-        if ((targetEmail && normEmail_(vals[2]) === targetEmail) || (targetId && String(vals[0]).trim() === targetId)) {
+        var vals = uSheet.getRange(r, 1, 1, Math.max(3, uSheet.getLastColumn())).getValues()[0];
+        if ((targetEmail && findRowEmail_(vals) === targetEmail) || (targetId && String(vals[0]).trim() === targetId)) {
           uSheet.deleteRow(r);
         }
       }
@@ -485,7 +622,7 @@ function doPost(e) {
     var tabs = body.tabs || {};
     var tabNames = Object.keys(tabs);
     var mergeTabMap = {
-      Users_Roster: function(r) { return normEmail_(r[2] || r[0]); },
+      Users_Roster: function(r) { return findRowEmail_(r) || normEmail_(r[0]); },
       Session_RSVPs: function(r) { return normEmail_(r[1] || r[7]) + "::" + String(r[8] || r[4] || "").trim().toLowerCase(); },
       Session_CheckIns: function(r) { return String(r[0] || "").trim().toLowerCase() || (normEmail_(r[3]) + "::" + String(r[6] || "").trim().toLowerCase()); }
     };
@@ -501,7 +638,7 @@ function doPost(e) {
           sheet.setFrozenRows(1);
         }
         var keyFn = mergeTabMap[name];
-        var existingRows = sheet.getLastRow() >= 2 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues() : [];
+        var existingRows = sheet.getLastRow() >= 2 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(headers.length, sheet.getLastColumn())).getValues() : [];
         var rowIndexByKey = {};
         for (var er = 0; er < existingRows.length; er++) {
           var ek = keyFn(existingRows[er]);
@@ -511,7 +648,7 @@ function doPost(e) {
           var incomingRow = tRows[nr];
           var nk = keyFn(incomingRow);
           if (nk && rowIndexByKey[nk]) {
-            sheet.getRange(rowIndexByKey[nk], 1, 1, headers.length).setValues([incomingRow]);
+            sheet.getRange(rowIndexByKey[nk], 1, 1, incomingRow.length).setValues([incomingRow]);
           } else {
             sheet.appendRow(incomingRow);
           }
@@ -542,11 +679,12 @@ function doPost(e) {
     // =========================================================================
     // GOOGLE SHEETS SYNC HELPERS
     // =========================================================================
-    function mergeGoogleSheetTabRows(existingUsers, sheetRows) {
+    function mergeGoogleSheetTabRows(existingUsers, sheetRows, authoritativeSheet = false) {
       const baseUsers = Array.isArray(existingUsers) ? existingUsers : [];
       const byEmail = new Map();
 
-      [...DEFAULT_USERS, ...baseUsers].forEach((u) => {
+      // Always seed primary & secondary admins first
+      DEFAULT_USERS.forEach((u) => {
         const email = normalizeEmail(u?.email);
         if (!email) return;
         byEmail.set(email, {
@@ -556,35 +694,38 @@ function doPost(e) {
         });
       });
 
+      // Preserve local users unless authoritativeSheet is replacing deleted rows
+      if (!authoritativeSheet || !Array.isArray(sheetRows) || sheetRows.length === 0) {
+        baseUsers.forEach((u) => {
+          const email = normalizeEmail(u?.email);
+          if (!email) return;
+          const prev = byEmail.get(email) || {};
+          byEmail.set(email, {
+            ...prev,
+            ...u,
+            email,
+            role: isSeededAdminEmail(email)
+              ? 'admin'
+              : isAdminRoleValue(u.role)
+              ? 'admin'
+              : prev.role || 'attendee'
+          });
+        });
+      }
+
       if (Array.isArray(sheetRows)) {
         sheetRows.forEach((row) => {
           if (!Array.isArray(row) || row.length === 0) return;
           const email = findEmailInRosterRow(row);
           if (!email) return;
-
-          const prev = byEmail.get(email) || {};
-          const rowRole = String(row[3] || prev.role || 'attendee').trim().toLowerCase();
-          let customResponses = prev.customResponses || {};
-          if (row[7]) {
-            try {
-              const parsed = typeof row[7] === 'string' ? JSON.parse(row[7]) : row[7];
-              if (parsed && typeof parsed === 'object') customResponses = parsed;
-            } catch (_) {}
+          const prev =
+            byEmail.get(email) ||
+            baseUsers.find((u) => normalizeEmail(u?.email) === email) ||
+            {};
+          const parsed = parseRosterUserRow(row, prev);
+          if (parsed) {
+            byEmail.set(email, parsed);
           }
-
-          byEmail.set(email, {
-            ...prev,
-            id: String(row[0] || prev.id || `usr-${Date.now()}`).trim(),
-            name: String(row[1] || prev.name || email.split('@')[0]).trim(),
-            email,
-            role: isSeededAdminEmail(email) ? 'admin' : rowRole === 'admin' ? 'admin' : 'attendee',
-            district: String(row[4] || prev.district || 'Copper Country ISD').trim(),
-            status: String(row[5] || prev.status || 'confirmed').trim().toLowerCase(),
-            registeredAt: row[6] ? String(row[6]) : prev.registeredAt || new Date().toISOString(),
-            authProvider: prev.authProvider || 'google.com',
-            googleVerified: true,
-            customResponses
-          });
         });
       }
 
@@ -614,9 +755,14 @@ function doPost(e) {
       }
     }
 
+    /**
+     * Fetches the live Users_Roster directly from Google Apps Script at sign-in.
+     * Returns { status: 'found' | 'not_found' | 'error', user: object | null, allRows?: array }.
+     * Surfaces a visible error toast if the network check fails instead of silently falling through.
+     */
     async function fetchLiveUserFromSheets(webAppUrl, rawEmail, showToast) {
       const targetEmail = normalizeEmail(rawEmail);
-      if (!targetEmail || !webAppUrl) return null;
+      if (!targetEmail || !webAppUrl) return { status: 'not_found', user: null };
 
       try {
         const url = `${webAppUrl}${webAppUrl.includes('?') ? '&' : '?'}action=pull&_t=${Date.now()}`;
@@ -625,40 +771,22 @@ function doPost(e) {
           throw new Error(`HTTP ${res.status} from Google Sheets Web App`);
         }
         const data = await res.json();
-        const rows = data?.tabs?.Users_Roster?.rows || data?.Users_Roster || [];
+        if (data && data.ok === false) {
+          throw new Error(data.error || 'Apps Script returned ok:false');
+        }
 
+        const rows = extractTabRows(data, 'Users_Roster');
         if (!Array.isArray(rows)) {
           throw new Error('Unexpected Users_Roster format returned by Apps Script.');
         }
 
         const matchedRow = rows.find((row) => findEmailInRosterRow(row) === targetEmail);
-        if (!matchedRow) return null;
-
-        const rowRole = String(matchedRow[3] || 'attendee').trim().toLowerCase();
-        let customResponses = {};
-        if (matchedRow[7]) {
-          try {
-            const parsed = typeof matchedRow[7] === 'string' ? JSON.parse(matchedRow[7]) : matchedRow[7];
-            if (parsed && typeof parsed === 'object') customResponses = parsed;
-          } catch (_) {}
+        if (!matchedRow) {
+          return { status: 'not_found', user: null, allRows: rows };
         }
 
-        return {
-          id: String(matchedRow[0] || `usr-${Date.now()}`).trim(),
-          name: String(matchedRow[1] || targetEmail.split('@')[0]).trim(),
-          email: targetEmail,
-          role: isSeededAdminEmail(targetEmail)
-            ? 'admin'
-            : rowRole === 'admin'
-            ? 'admin'
-            : 'attendee',
-          district: String(matchedRow[4] || 'Copper Country ISD').trim(),
-          status: String(matchedRow[5] || 'confirmed').trim().toLowerCase(),
-          authProvider: 'google.com',
-          googleVerified: true,
-          registeredAt: matchedRow[6] ? String(matchedRow[6]) : new Date().toISOString(),
-          customResponses
-        };
+        const parsedUser = parseRosterUserRow(matchedRow, {});
+        return { status: 'found', user: parsedUser, allRows: rows };
       } catch (err) {
         console.error('Live Users_Roster lookup failed:', err);
         if (typeof showToast === 'function') {
@@ -667,7 +795,7 @@ function doPost(e) {
             'error'
           );
         }
-        return null;
+        return { status: 'error', user: null, error: err?.message || 'Network error' };
       }
     }
 
@@ -679,6 +807,49 @@ function doPost(e) {
           <path fill="#FBBC05" d="M5.28 14.26c-.24-.72-.38-1.49-.38-2.26s.14-1.54.38-2.26V6.6H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.4l3.99-3.14z" />
           <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.6l3.99 3.14c.95-2.85 3.6-4.99 6.72-4.99z" />
         </svg>
+      );
+    }
+
+    function ConstellationBackdropSVG() {
+      return (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl">
+          {/* Starfield & Constellation Lines */}
+          <svg
+            viewBox="0 0 1200 420"
+            fill="none"
+            preserveAspectRatio="xMidYMid slice"
+            className="w-full h-full opacity-55"
+            aria-hidden="true"
+          >
+            <g stroke="#fde047" strokeOpacity="0.28" strokeWidth="1.2" strokeDasharray="3 4">
+              <line x1="120" y1="85" x2="230" y2="55" />
+              <line x1="230" y1="55" x2="340" y2="110" />
+              <line x1="340" y1="110" x2="470" y2="75" />
+              <line x1="760" y1="70" x2="880" y2="115" />
+              <line x1="880" y1="115" x2="1010" y2="65" />
+              <line x1="1010" y1="65" x2="1105" y2="135" />
+              <line x1="880" y1="115" x2="945" y2="195" />
+            </g>
+            <g fill="#fef08a">
+              <circle cx="120" cy="85" r="3.5" className="star-twinkle" />
+              <circle cx="230" cy="55" r="4.5" className="star-twinkle-delayed" />
+              <circle cx="340" cy="110" r="3" className="star-twinkle" />
+              <circle cx="470" cy="75" r="4" className="star-twinkle-delayed" />
+              <circle cx="620" cy="48" r="2.5" className="star-twinkle" />
+              <circle cx="760" cy="70" r="4" className="star-twinkle-delayed" />
+              <circle cx="880" cy="115" r="4.5" className="star-twinkle" />
+              <circle cx="1010" cy="65" r="5" className="star-twinkle-delayed" />
+              <circle cx="1105" cy="135" r="3" className="star-twinkle" />
+              <circle cx="945" cy="195" r="3.2" className="star-twinkle-delayed" />
+            </g>
+            {/* Upper Peninsula Pine Treeline Silhouette */}
+            <path
+              d="M0 420 L0 365 L35 365 L52 330 L68 365 L95 365 L118 312 L140 365 L170 350 L190 318 L212 365 L260 365 L282 325 L304 365 L360 365 L384 328 L405 365 L780 365 L805 322 L828 365 L862 365 L888 304 L914 365 L948 365 L972 320 L996 365 L1035 365 L1062 296 L1090 365 L1130 365 L1155 324 L1180 365 L1200 365 L1200 420 Z"
+              fill="#070e22"
+              fillOpacity="0.65"
+            />
+          </svg>
+        </div>
       );
     }
 
@@ -700,11 +871,11 @@ function doPost(e) {
     // MAIN APP COMPONENT
     // =========================================================================
     function App() {
-      const [sheetsWebAppUrl, setSheetsWebAppUrl] = useState(
-        () => localStorage.getItem(STORAGE_KEY_WEBAPP) || DEFAULT_GOOGLE_SHEETS_WEBAPP_URL
+      const [sheetsWebAppUrl, setSheetsWebAppUrl] = useState(() =>
+        readSettingWithMigration(STORAGE_KEY_WEBAPP, ['webapp_url', 'sheets_webapp'], DEFAULT_GOOGLE_SHEETS_WEBAPP_URL)
       );
-      const [oauthClientId, setOauthClientId] = useState(
-        () => localStorage.getItem(STORAGE_KEY_CLIENT_ID) || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
+      const [oauthClientId, setOauthClientId] = useState(() =>
+        readSettingWithMigration(STORAGE_KEY_CLIENT_ID, ['client_id', 'oauth_client'], DEFAULT_GOOGLE_OAUTH_CLIENT_ID)
       );
       const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
       const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'error'
@@ -713,13 +884,13 @@ function doPost(e) {
       const [branding, setBranding] = useState(DEFAULT_BRANDING);
       const [sessionTracks] = useState(DEFAULT_TRACKS);
       const [formFields] = useState(DEFAULT_FORM_FIELDS);
-      const [sessions] = useState(DEFAULT_SESSIONS);
+      const [sessions, setSessions] = useState(DEFAULT_SESSIONS);
       const [users, setUsers] = useState(DEFAULT_USERS);
       const [rsvps, setRsvps] = useState([]);
       const [checkins, setCheckins] = useState([]);
       const [announcements, setAnnouncements] = useState(DEFAULT_ANNOUNCEMENTS);
       const [rooms] = useState(DEFAULT_ROOMS);
-      const [eventGuide] = useState(DEFAULT_EVENT_GUIDE);
+      const [eventGuide, setEventGuide] = useState(DEFAULT_EVENT_GUIDE);
 
       const [googleSession, setGoogleSession] = useState(() => {
         try {
@@ -738,6 +909,11 @@ function doPost(e) {
       const [adaLargeText, setAdaLargeText] = useState(false);
       const [toast, setToast] = useState(null);
 
+      const usersRef = useRef(users);
+      useEffect(() => {
+        usersRef.current = users;
+      }, [users]);
+
       // Load local cache on startup
       useEffect(() => {
         try {
@@ -745,11 +921,20 @@ function doPost(e) {
           if (!raw) return;
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed.users) && parsed.users.length > 0) {
-            setUsers(mergeGoogleSheetTabRows(parsed.users, []));
+            setUsers(mergeGoogleSheetTabRows(parsed.users, [], false));
+          }
+          if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+            setSessions(parsed.sessions);
           }
           if (Array.isArray(parsed.rsvps)) setRsvps(parsed.rsvps);
           if (Array.isArray(parsed.checkins)) setCheckins(parsed.checkins);
           if (Array.isArray(parsed.announcements)) setAnnouncements(parsed.announcements);
+          if (parsed.branding && typeof parsed.branding === 'object') {
+            setBranding((prev) => ({ ...prev, ...parsed.branding }));
+          }
+          if (parsed.eventGuide && typeof parsed.eventGuide === 'object') {
+            setEventGuide((prev) => ({ ...prev, ...parsed.eventGuide }));
+          }
         } catch (_) {}
       }, []);
 
@@ -758,10 +943,10 @@ function doPost(e) {
         try {
           localStorage.setItem(
             STORAGE_KEY_STATE,
-            JSON.stringify({ users, rsvps, checkins, announcements })
+            JSON.stringify({ users, sessions, rsvps, checkins, announcements, branding, eventGuide })
           );
         } catch (_) {}
-      }, [users, rsvps, checkins, announcements]);
+      }, [users, sessions, rsvps, checkins, announcements, branding, eventGuide]);
 
       useEffect(() => {
         if (googleSession) localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(googleSession));
@@ -772,7 +957,7 @@ function doPost(e) {
         setToast({ message, type });
         setTimeout(() => {
           setToast((prev) => (prev?.message === message ? null : prev));
-        }, 4500);
+        }, 5000);
       }, []);
 
       // Pull latest rows from Google Sheets
@@ -785,56 +970,79 @@ function doPost(e) {
             const res = await fetch(url, { method: 'GET', redirect: 'follow' });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
-            if (!data.ok) throw new Error(data.error || 'Apps Script returned error');
+            if (data && data.ok === false) throw new Error(data.error || 'Apps Script returned error');
 
             if (data.spreadsheetUrl) setSpreadsheetUrl(data.spreadsheetUrl);
 
-            const sheetUsers = data?.tabs?.Users_Roster?.rows;
+            const sheetUsers = extractTabRows(data, 'Users_Roster');
             if (Array.isArray(sheetUsers)) {
-              setUsers((prev) => mergeGoogleSheetTabRows(prev, sheetUsers));
+              setUsers((prev) => mergeGoogleSheetTabRows(prev, sheetUsers, sheetUsers.length > 0));
             }
 
-            const sheetRsvps = data?.tabs?.Session_RSVPs?.rows;
+            const sheetSessions = extractTabRows(data, 'Sessions_Agenda');
+            if (Array.isArray(sheetSessions) && sheetSessions.length > 0) {
+              const parsedSessions = sheetSessions
+                .filter((r) => Array.isArray(r) && cleanText(r[1]))
+                .map((r, idx) => ({
+                  id: cleanText(r[0]) || `ses-${idx + 1}`,
+                  title: cleanText(r[1]),
+                  speaker: cleanText(r[2]),
+                  timeSlot: cleanText(r[3]),
+                  room: cleanText(r[4]),
+                  track: cleanText(r[5]) || 'Keynote & General',
+                  capacity: Number(r[6]) || 40,
+                  code: cleanText(r[7]).toUpperCase() || `CODE${idx + 1}`,
+                  description: cleanText(r[8])
+                }));
+              if (parsedSessions.length > 0) setSessions(parsedSessions);
+            }
+
+            const sheetRsvps = extractTabRows(data, 'Session_RSVPs');
             if (Array.isArray(sheetRsvps)) {
               setRsvps(
                 sheetRsvps
-                  .filter((r) => r && (r[1] || r[2]) && (r[4] || r[8]))
+                  .filter((r) => Array.isArray(r) && (r[1] || r[2]) && (r[4] || r[8]))
                   .map((r) => ({
                     email: normalizeEmail(r[1]),
-                    userId: String(r[2] || '').trim(),
-                    sessionId: String(r[4] || r[8] || '').trim(),
-                    status: String(r[6] || 'confirmed').trim().toLowerCase()
+                    userId: cleanText(r[2]),
+                    sessionId: cleanText(r[4] || r[8]),
+                    status: cleanText(r[6] || 'confirmed').toLowerCase()
                   }))
               );
             }
 
-            const sheetCheckins = data?.tabs?.Session_CheckIns?.rows;
+            const sheetCheckins = extractTabRows(data, 'Session_CheckIns');
             if (Array.isArray(sheetCheckins)) {
               setCheckins(
                 sheetCheckins
-                  .filter((r) => r && (r[3] || r[2]) && r[6])
+                  .filter((r) => Array.isArray(r) && (r[3] || r[2]) && r[6])
                   .map((r) => ({
-                    id: String(r[0] || `chk-${Math.random()}`).trim(),
-                    timestamp: String(r[1] || new Date().toISOString()),
-                    userId: String(r[2] || '').trim(),
+                    id: cleanText(r[0]) || `chk-${Math.random()}`,
+                    timestamp: cleanText(r[1]) || new Date().toISOString(),
+                    userId: cleanText(r[2]),
                     email: normalizeEmail(r[3]),
-                    sessionId: String(r[6] || '').trim(),
-                    method: String(r[8] || 'Typed Session Code')
+                    name: cleanText(r[4]),
+                    district: cleanText(r[5]),
+                    sessionId: cleanText(r[6]),
+                    sessionTitle: cleanText(r[7]),
+                    method: cleanText(r[8]) || 'Typed Session Code'
                   }))
               );
             }
 
-            const sheetAnns = data?.tabs?.Announcements?.rows;
+            const sheetAnns = extractTabRows(data, 'Announcements');
             if (Array.isArray(sheetAnns) && sheetAnns.length > 0) {
               setAnnouncements(
-                sheetAnns.map((r) => ({
-                  id: String(r[0] || `ann-${Math.random()}`),
-                  title: String(r[1] || ''),
-                  message: String(r[2] || ''),
-                  audience: String(r[3] || 'All Attendees'),
-                  urgent: String(r[4]).toLowerCase() === 'true' || r[4] === true,
-                  createdAt: String(r[5] || new Date().toISOString())
-                }))
+                sheetAnns
+                  .filter((r) => Array.isArray(r) && cleanText(r[1]))
+                  .map((r) => ({
+                    id: cleanText(r[0]) || `ann-${Math.random()}`,
+                    title: cleanText(r[1]),
+                    message: cleanText(r[2]),
+                    audience: cleanText(r[3]) || 'All Attendees',
+                    urgent: String(r[4]).toLowerCase() === 'true' || r[4] === true,
+                    createdAt: cleanText(r[5]) || new Date().toISOString()
+                  }))
               );
             }
 
@@ -855,7 +1063,7 @@ function doPost(e) {
       useEffect(() => {
         pullFromGoogleSheets(true);
         const interval = setInterval(() => {
-          if (document.visibilityState === 'visible') {
+          if (document.visibilityState === 'visible' && navigator.onLine !== false) {
             pullFromGoogleSheets(true);
           }
         }, 30000);
@@ -871,61 +1079,106 @@ function doPost(e) {
       const currentGoogleUserRecord = useMemo(() => {
         if (!googleSession?.email) return null;
         const target = normalizeEmail(googleSession.email);
-        return users.find((u) => normalizeEmail(u.email) === target) || null;
+        const found = users.find((u) => normalizeEmail(u.email) === target);
+        if (found) {
+          return isSeededAdminEmail(target) ? { ...found, role: 'admin' } : found;
+        }
+        if (isSeededAdminEmail(target)) {
+          return {
+            id: `usr-admin-${target}`,
+            name: googleSession.displayName || target.split('@')[0],
+            email: target,
+            role: 'admin',
+            district: 'Copper Country ISD',
+            status: 'confirmed',
+            customResponses: {}
+          };
+        }
+        return null;
       }, [users, googleSession]);
 
       const currentAttendee = currentGoogleUserRecord;
-      const currentAdmin = currentGoogleUserRecord?.role === 'admin' ? currentGoogleUserRecord : null;
+      const currentAdmin =
+        currentGoogleUserRecord &&
+        (isAdminRoleValue(currentGoogleUserRecord.role) || isSeededAdminEmail(currentGoogleUserRecord.email))
+          ? currentGoogleUserRecord
+          : null;
 
       // Sign-in handler with live Google Sheet lookup before showing onboarding
       const handleGoogleAuthSuccess = async (googleProfile, mode = 'attendee') => {
-        const cleanEmail = normalizeEmail(googleProfile.email);
+        const cleanEmail = normalizeEmail(googleProfile?.email);
         if (!cleanEmail) {
           showToast('A valid email address is required.', 'error');
           return false;
         }
 
-        const isPrimaryAdminEmail = isSeededAdminEmail(cleanEmail);
+        const isSeededAdmin = isSeededAdminEmail(cleanEmail);
         const normalizedGoogle = {
           uid: googleProfile.uid || `google-${Date.now()}`,
           email: cleanEmail,
           displayName:
-            (googleProfile.displayName || '').trim() ||
+            cleanText(googleProfile.displayName) ||
             cleanEmail.split('@')[0].replace(/[._-]+/g, ' '),
           photoURL: googleProfile.photoURL || '',
           authProvider: googleProfile.authProvider || 'google.com'
         };
 
-        let existingUser = users.find((u) => normalizeEmail(u.email) === cleanEmail);
+        // Always read from latest usersRef to avoid stale render closures
+        let existingUser = usersRef.current.find((u) => normalizeEmail(u.email) === cleanEmail);
 
-        if (!existingUser && sheetsWebAppUrl) {
-          showToast('Checking live Google Sheet for your account...', 'info');
-          const liveUser = await fetchLiveUserFromSheets(sheetsWebAppUrl, cleanEmail, showToast);
-          if (liveUser) {
-            existingUser = liveUser;
-            setUsers((prev) => {
-              const filtered = prev.filter((u) => normalizeEmail(u.email) !== cleanEmail);
-              return [...filtered, liveUser];
-            });
+        // Check live Google Sheet if user is not yet in local memory OR if signing in as Admin
+        // while local memory hasn't picked up their admin role yet
+        const needsLiveSheetCheck =
+          Boolean(sheetsWebAppUrl) &&
+          (!existingUser || (mode === 'admin' && !isSeededAdmin && !isAdminRoleValue(existingUser.role)));
+
+        if (needsLiveSheetCheck) {
+          const liveResult = await fetchLiveUserFromSheets(sheetsWebAppUrl, cleanEmail, showToast);
+
+          if (liveResult.status === 'found' && liveResult.user) {
+            existingUser = liveResult.user;
+            if (Array.isArray(liveResult.allRows)) {
+              setUsers((prev) => mergeGoogleSheetTabRows(prev, liveResult.allRows, liveResult.allRows.length > 0));
+            } else {
+              setUsers((prev) => {
+                const filtered = prev.filter((u) => normalizeEmail(u.email) !== cleanEmail);
+                return [...filtered, liveResult.user];
+              });
+            }
+          } else if (liveResult.status === 'error' && !existingUser && !isSeededAdmin) {
+            // Do NOT fall through to the registration modal if the sheet fetch itself errored
+            return false;
           }
         }
 
         if (existingUser) {
-          const resolvedRole = isPrimaryAdminEmail ? 'admin' : existingUser.role || 'attendee';
+          const resolvedRole =
+            isSeededAdmin || isAdminRoleValue(existingUser.role) ? 'admin' : 'attendee';
+          const normalizedExisting = { ...existingUser, email: cleanEmail, role: resolvedRole };
+
+          setUsers((prev) => {
+            const exists = prev.some((u) => normalizeEmail(u.email) === cleanEmail);
+            if (!exists) return [...prev, normalizedExisting];
+            return prev.map((u) =>
+              normalizeEmail(u.email) === cleanEmail ? { ...u, ...normalizedExisting } : u
+            );
+          });
           setGoogleSession(normalizedGoogle);
+          setPendingOnboarding(null);
           setAuthModalMode(null);
 
           if (mode === 'admin' && resolvedRole !== 'admin') {
-            showToast(`${cleanEmail} does not have Admin access.`, 'error');
+            showToast(`${cleanEmail} does not have Admin role in Users_Roster.`, 'error');
             setActivePortal('attendee');
             return false;
           }
+
           setActivePortal(mode === 'admin' ? 'admin' : 'attendee');
-          showToast(`Welcome back, ${existingUser.name}!`);
+          showToast(`Welcome back, ${normalizedExisting.name}!`);
           return true;
         }
 
-        if (isPrimaryAdminEmail) {
+        if (isSeededAdmin) {
           const adminUser = {
             id: `usr-admin-${Date.now()}`,
             name: normalizedGoogle.displayName,
@@ -940,12 +1193,22 @@ function doPost(e) {
           };
           setUsers((prev) => [...prev, adminUser]);
           setGoogleSession(normalizedGoogle);
+          setPendingOnboarding(null);
           setAuthModalMode(null);
           setActivePortal(mode === 'admin' ? 'admin' : 'attendee');
           showToast(`Signed in as Admin (${cleanEmail}).`);
           return true;
         }
 
+        if (mode === 'admin') {
+          showToast(
+            `${cleanEmail} was not found as an Admin in Users_Roster. Ask an admin to add your email with Role "admin".`,
+            'error'
+          );
+          return false;
+        }
+
+        // Confirmed brand-new attendee -> open profile registration dialog
         setGoogleSession(normalizedGoogle);
         setAuthModalMode(null);
         setPendingOnboarding(normalizedGoogle);
@@ -957,7 +1220,7 @@ function doPost(e) {
         const cleanEmail = normalizeEmail(pendingOnboarding.email);
         const newUser = {
           id: `usr-${Date.now()}`,
-          name: (name || pendingOnboarding.displayName || 'Educator').trim(),
+          name: cleanText(name || pendingOnboarding.displayName || 'Educator'),
           email: cleanEmail,
           role: isSeededAdminEmail(cleanEmail) ? 'admin' : 'attendee',
           district,
@@ -994,11 +1257,13 @@ function doPost(e) {
         if (!currentAttendee) return;
         const updated = {
           ...currentAttendee,
-          name: name.trim() || currentAttendee.name,
+          name: cleanText(name) || currentAttendee.name,
           district: district || currentAttendee.district,
           customResponses: customResponses || currentAttendee.customResponses
         };
-        setUsers((prev) => prev.map((u) => (u.id === currentAttendee.id ? updated : u)));
+        setUsers((prev) =>
+          prev.map((u) => (normalizeEmail(u.email) === normalizeEmail(currentAttendee.email) ? updated : u))
+        );
         const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
           action: 'upsertUser',
           user: updated
@@ -1059,7 +1324,7 @@ function doPost(e) {
         }
         const ses = sessions.find((s) => s.id === sessionId);
         if (!ses) return false;
-        const clean = String(typedCode || '').trim().toUpperCase();
+        const clean = cleanText(typedCode).toUpperCase();
         if (clean !== ses.code.toUpperCase()) {
           showToast(`Code "${clean}" does not match "${ses.title}".`, 'error');
           return false;
@@ -1088,7 +1353,7 @@ function doPost(e) {
 
       const handleAdminAddUser = async (form) => {
         const cleanEmail = normalizeEmail(form.email);
-        if (!form.name.trim() || !cleanEmail) {
+        if (!cleanText(form.name) || !cleanEmail) {
           showToast('Full Name and Email are required.', 'error');
           return false;
         }
@@ -1098,12 +1363,12 @@ function doPost(e) {
         }
         const newUser = {
           id: `usr-${Date.now()}`,
-          name: form.name.trim(),
+          name: cleanText(form.name),
           email: cleanEmail,
-          role: form.role === 'admin' ? 'admin' : 'attendee',
+          role: form.role === 'admin' || isSeededAdminEmail(cleanEmail) ? 'admin' : 'attendee',
           district: form.district || 'Copper Country ISD',
           authProvider: 'google.com',
-          googleVerified: false,
+          googleVerified: true,
           status: 'confirmed',
           registeredAt: new Date().toISOString(),
           customResponses: {}
@@ -1117,12 +1382,38 @@ function doPost(e) {
           return false;
         }
         setUsers((prev) => [...prev, newUser]);
-        showToast(`Added ${newUser.email} directly to Google Sheets!`);
+        showToast(`Added ${newUser.email} (${newUser.role}) directly to Google Sheets!`);
         return true;
+      };
+
+      const handleAdminToggleUserRole = async (user) => {
+        const cleanEmail = normalizeEmail(user.email);
+        if (isSeededAdminEmail(cleanEmail)) {
+          showToast(`${cleanEmail} is a protected primary/secondary admin.`, 'info');
+          return;
+        }
+        const nextRole = isAdminRoleValue(user.role) ? 'attendee' : 'admin';
+        const updatedUser = { ...user, email: cleanEmail, role: nextRole };
+        const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          action: 'upsertUser',
+          user: updatedUser
+        });
+        if (!res.ok) {
+          showToast(`Failed to update role in Google Sheet: ${res.error}`, 'error');
+          return;
+        }
+        setUsers((prev) =>
+          prev.map((u) => (normalizeEmail(u.email) === cleanEmail ? updatedUser : u))
+        );
+        showToast(`Updated ${cleanEmail} role to ${nextRole.toUpperCase()} in Google Sheets.`);
       };
 
       const handleAdminDeleteUser = async (user) => {
         const cleanEmail = normalizeEmail(user.email);
+        if (isSeededAdminEmail(cleanEmail)) {
+          showToast(`${cleanEmail} is a pre-seeded admin and cannot be deleted.`, 'warning');
+          return;
+        }
         const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
           action: 'deleteUser',
           email: cleanEmail,
@@ -1136,6 +1427,36 @@ function doPost(e) {
             ? `Deleted ${cleanEmail} from website & Google Sheet.`
             : `Deleted locally (Sheet delete error: ${res.error}).`,
           res.ok ? 'info' : 'warning'
+        );
+      };
+
+      const handleSaveSessionsToSheet = async (nextSessions) => {
+        setSessions(nextSessions);
+        const rows = nextSessions.map((s) => [
+          s.id,
+          s.title,
+          s.speaker,
+          s.timeSlot,
+          s.room,
+          s.track,
+          Number(s.capacity) || 40,
+          String(s.code || '').toUpperCase(),
+          s.description
+        ]);
+        const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          action: 'syncAllTabs',
+          tabs: {
+            Sessions_Agenda: {
+              headers: ['Session ID', 'Title', 'Speaker', 'Time Slot', 'Room', 'Track', 'Capacity', 'Code', 'Description'],
+              rows
+            }
+          }
+        });
+        showToast(
+          res.ok
+            ? 'Sessions updated & synced to Google Sheets!'
+            : `Saved locally (Sheet sync error: ${res.error}).`,
+          res.ok ? 'success' : 'warning'
         );
       };
 
@@ -1176,7 +1497,7 @@ function doPost(e) {
         });
         if (res.ok && res.action === 'upsertUser') {
           setSyncStatus('connected');
-          showToast('Success! Live Apps Script supports upsertUser and wrote to Users_Roster.');
+          showToast('Live Apps Script supports upsertUser and wrote to Users_Roster.');
         } else if (res.ok) {
           setSyncStatus('error');
           showToast('Apps Script responded but may be missing upsertUser. Redeploy New version.', 'warning');
@@ -1203,21 +1524,26 @@ function doPost(e) {
       return (
         <div
           style={{ fontSize: adaLargeText ? '108%' : undefined }}
-          className="min-h-screen flex flex-col bg-[#0a142f] text-slate-50"
+          className="min-h-screen flex flex-col bg-[#0a142f] text-slate-50 pb-16 sm:pb-0"
         >
           {/* Header */}
-          <header className="sticky top-0 z-40 border-b border-sky-200/20 bg-[#070e22]/95 backdrop-blur-md">
+          <header className="sticky top-0 z-40 border-b border-sky-200/20 bg-[#070e22]/95 backdrop-blur-md print:hidden">
             <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setActivePortal('public')}
-                className="text-left min-w-0"
+                className="text-left min-w-0 flex items-center gap-2.5"
               >
-                <div className="text-sm sm:text-base font-black tracking-wider uppercase text-amber-300 truncate">
-                  {branding.title}
-                </div>
-                <div className="text-xs text-slate-300 font-semibold truncate">
-                  {branding.subtitle} • {branding.dateDisplay}
+                <span className="hidden sm:inline-flex w-8 h-8 rounded-xl bg-amber-300/15 border border-amber-300/40 items-center justify-center text-amber-300 font-black">
+                  ✦
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm sm:text-base font-black tracking-wider uppercase text-amber-300 truncate">
+                    {branding.title}
+                  </div>
+                  <div className="text-xs text-slate-300 font-semibold truncate">
+                    {branding.subtitle} • {branding.dateDisplay}
+                  </div>
                 </div>
               </button>
 
@@ -1225,6 +1551,7 @@ function doPost(e) {
                 <button
                   type="button"
                   onClick={() => setAdaLargeText((p) => !p)}
+                  title="Toggle Larger Text"
                   className={`px-2.5 py-1.5 rounded-xl font-extrabold border ${
                     adaLargeText ? 'bg-amber-300 text-slate-950 border-amber-200' : 'bg-slate-900 border-slate-600'
                   }`}
@@ -1250,17 +1577,19 @@ function doPost(e) {
                     <GoogleLogoSVG className="w-4 h-4" /> Sign in with Google
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => (currentAdmin ? setActivePortal('admin') : setAuthModalMode('admin'))}
-                  className={`px-3 py-1.5 rounded-xl font-bold border ${
-                    activePortal === 'admin'
-                      ? 'bg-amber-300 text-slate-950 border-amber-200'
-                      : 'bg-slate-900 border-sky-300/40 text-amber-200'
-                  }`}
-                >
-                  Admin
-                </button>
+                {currentAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setActivePortal('admin')}
+                    className={`px-3 py-1.5 rounded-xl font-bold border ${
+                      activePortal === 'admin'
+                        ? 'bg-amber-300 text-slate-950 border-amber-200'
+                        : 'bg-slate-900 border-sky-300/40 text-amber-200'
+                    }`}
+                  >
+                    Admin Console
+                  </button>
+                )}
                 {googleSession && (
                   <button
                     type="button"
@@ -1276,14 +1605,14 @@ function doPost(e) {
 
           {/* Urgent Announcement Banner */}
           {branding.showAnnouncements && urgentAnnouncement && (
-            <div className="bg-amber-300 text-slate-950 px-4 py-2 text-xs sm:text-sm font-bold text-center">
+            <div className="bg-amber-300 text-slate-950 px-4 py-2 text-xs sm:text-sm font-bold text-center print:hidden">
               <strong className="font-black">{urgentAnnouncement.title}:</strong> {urgentAnnouncement.message}
             </div>
           )}
 
           {/* Toast */}
           {toast && (
-            <div className="fixed bottom-5 right-5 z-50 max-w-sm">
+            <div className="fixed bottom-20 sm:bottom-5 right-5 z-50 max-w-sm print:hidden">
               <div
                 className={`px-4 py-3 rounded-2xl shadow-2xl border-2 text-xs font-bold flex items-center gap-3 ${
                   toast.type === 'error'
@@ -1307,38 +1636,75 @@ function doPost(e) {
           <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-8 space-y-10">
             {activePortal === 'public' && (
               <>
-                <section className="rounded-3xl border border-sky-200/25 bg-gradient-to-br from-[#101e42] via-[#132959] to-[#0a142f] p-7 sm:p-12 space-y-5 shadow-2xl">
-                  <div className="text-xs font-extrabold uppercase tracking-widest text-teal-200">
-                    Copper Country Intermediate School District
+                <section className="relative overflow-hidden rounded-3xl border border-sky-200/25 bg-gradient-to-br from-[#0e1d45] via-[#132959] to-[#081026] p-7 sm:p-12 shadow-2xl">
+                  <ConstellationBackdropSVG />
+                  <div className="relative z-10 space-y-5">
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-950/80 border border-teal-300/30 text-xs font-extrabold uppercase tracking-widest text-teal-200">
+                      <span>✦</span> Copper Country Intermediate School District
+                    </div>
+                    <h1 className="text-3xl sm:text-5xl font-black tracking-wide uppercase text-amber-300 drop-shadow">
+                      {branding.title}
+                    </h1>
+                    <p className="text-base sm:text-lg font-bold text-white">
+                      {branding.subtitle} • {branding.dateDisplay}
+                    </p>
+                    <p className="text-xs sm:text-sm font-semibold text-teal-200">
+                      {branding.venueName}
+                    </p>
+                    <p className="text-sm text-slate-200 max-w-2xl leading-relaxed">
+                      {branding.heroDescription}
+                    </p>
+                    <div className="pt-2 flex flex-wrap items-center gap-3">
+                      {currentAttendee ? (
+                        <button
+                          onClick={() => setActivePortal('attendee')}
+                          className="px-6 py-3 rounded-2xl bg-amber-300 hover:bg-amber-200 text-slate-950 font-black text-sm shadow-lg"
+                        >
+                          Open My Schedule & Check-In
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => setAuthModalMode('attendee')}
+                          className="px-6 py-3 rounded-2xl bg-white hover:bg-slate-100 text-slate-950 font-black text-sm shadow-xl flex items-center gap-2.5"
+                        >
+                          <GoogleLogoSVG className="w-5 h-5" /> Sign in with Google
+                        </button>
+                      )}
+                      {currentAdmin && (
+                        <button
+                          onClick={() => setActivePortal('admin')}
+                          className="px-5 py-3 rounded-2xl bg-slate-900/90 hover:bg-slate-800 border border-amber-300/50 text-amber-200 font-extrabold text-sm"
+                        >
+                          Open Admin Console
+                        </button>
+                      )}
+                      <span className="text-xs text-emerald-200 font-semibold px-3 py-1.5 rounded-full bg-emerald-950/75 border border-emerald-300/40">
+                        Live Sheet Sync (30s):{' '}
+                        {syncStatus === 'connected'
+                          ? `Connected (${lastSyncedAt})`
+                          : syncStatus === 'error'
+                          ? 'Sync Error'
+                          : 'Connecting...'}
+                      </span>
+                    </div>
                   </div>
-                  <h1 className="text-3xl sm:text-5xl font-black tracking-wide uppercase text-amber-300">
-                    {branding.title}
-                  </h1>
-                  <p className="text-base sm:text-lg font-bold text-white">
-                    {branding.subtitle} • {branding.dateDisplay}
-                  </p>
-                  <p className="text-sm text-slate-200 max-w-2xl leading-relaxed">
-                    {branding.heroDescription}
-                  </p>
-                  <div className="pt-2 flex flex-wrap items-center gap-3">
-                    {currentAttendee ? (
-                      <button
-                        onClick={() => setActivePortal('attendee')}
-                        className="px-6 py-3 rounded-2xl bg-amber-300 text-slate-950 font-black text-sm shadow-lg"
-                      >
-                        Open My Schedule & Check-In
-                      </button>
-                    ) : (
-                      <button
-                        onClick={() => setAuthModalMode('attendee')}
-                        className="px-6 py-3 rounded-2xl bg-white hover:bg-slate-100 text-slate-950 font-black text-sm shadow-xl flex items-center gap-2.5"
-                      >
-                        <GoogleLogoSVG className="w-5 h-5" /> Sign in with Google
-                      </button>
-                    )}
-                    <span className="text-xs text-emerald-200 font-semibold px-3 py-1.5 rounded-full bg-emerald-950/70 border border-emerald-300/40">
-                      Live Sync: {syncStatus === 'connected' ? `Connected (${lastSyncedAt})` : syncStatus === 'error' ? 'Sync Error' : 'Connecting...'}
-                    </span>
+                </section>
+
+                {/* Quick Conference Info Strip */}
+                <section className="grid sm:grid-cols-3 gap-4 text-xs">
+                  <div className="rounded-2xl bg-[#101e42]/90 border border-sky-200/20 p-4">
+                    <div className="text-amber-300 font-black uppercase tracking-wider mb-1">Guest Wi-Fi</div>
+                    <div className="text-slate-200">
+                      Network: <strong>{eventGuide.wifiNetwork}</strong> • Password: <code>{eventGuide.wifiPassword}</code>
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#101e42]/90 border border-sky-200/20 p-4">
+                    <div className="text-teal-300 font-black uppercase tracking-wider mb-1">Lunch & Hospitality</div>
+                    <div className="text-slate-200">{eventGuide.lunchInfo}</div>
+                  </div>
+                  <div className="rounded-2xl bg-[#101e42]/90 border border-sky-200/20 p-4">
+                    <div className="text-sky-300 font-black uppercase tracking-wider mb-1">SCECH Attendance</div>
+                    <div className="text-slate-200">{eventGuide.scechInstructions}</div>
                   </div>
                 </section>
 
@@ -1374,9 +1740,11 @@ function doPost(e) {
                         currentAttendee &&
                         rsvps.some(
                           (r) =>
-                            normalizeEmail(r.email) === normalizeEmail(currentAttendee.email) &&
+                            (normalizeEmail(r.email) === normalizeEmail(currentAttendee.email) ||
+                              r.userId === currentAttendee.id) &&
                             r.sessionId === ses.id
                         );
+                      const seatCount = rsvps.filter((r) => r.sessionId === ses.id).length;
                       return (
                         <div
                           key={ses.id}
@@ -1396,7 +1764,12 @@ function doPost(e) {
                             <p className="text-xs text-slate-200 leading-relaxed">{ses.description}</p>
                           </div>
                           <div className="pt-3 border-t border-sky-200/15 flex items-center justify-between gap-2 text-xs">
-                            <span className="font-bold text-teal-200">{ses.room}</span>
+                            <div>
+                              <div className="font-bold text-teal-200">{ses.room}</div>
+                              <div className="text-[11px] text-slate-400">
+                                {seatCount} / {ses.capacity} reserved
+                              </div>
+                            </div>
                             <button
                               onClick={() => handleToggleRsvp(ses.id)}
                               className={`px-3 py-1.5 rounded-xl font-extrabold ${
@@ -1419,6 +1792,8 @@ function doPost(e) {
             {activePortal === 'attendee' && currentAttendee && (
               <AttendeePortalView
                 attendee={currentAttendee}
+                isAdmin={Boolean(currentAdmin)}
+                onOpenAdmin={() => setActivePortal('admin')}
                 attendeeTab={attendeeTab}
                 setAttendeeTab={setAttendeeTab}
                 sessions={sessions}
@@ -1440,8 +1815,13 @@ function doPost(e) {
                 setAdminTab={setAdminTab}
                 users={users}
                 sessions={sessions}
+                sessionTracks={sessionTracks}
                 rsvps={rsvps}
                 checkins={checkins}
+                branding={branding}
+                setBranding={setBranding}
+                eventGuide={eventGuide}
+                setEventGuide={setEventGuide}
                 announcements={announcements}
                 setAnnouncements={setAnnouncements}
                 sheetsWebAppUrl={sheetsWebAppUrl}
@@ -1454,20 +1834,51 @@ function doPost(e) {
                 onPullFromSheets={() => pullFromGoogleSheets(false)}
                 onTestLiveUpsert={handleTestLiveUpsert}
                 onAdminAddUser={handleAdminAddUser}
+                onAdminToggleUserRole={handleAdminToggleUserRole}
                 onAdminDeleteUser={handleAdminDeleteUser}
+                onSaveSessionsToSheet={handleSaveSessionsToSheet}
                 onSyncAnnouncementsOnly={handleSyncAnnouncementsOnly}
                 showToast={showToast}
               />
             )}
           </main>
 
+          {/* Mobile Bottom Navigation Bar */}
+          <nav className="sm:hidden fixed bottom-0 inset-x-0 z-40 bg-[#070e22]/95 border-t border-sky-200/20 backdrop-blur-md px-3 py-2 flex items-center justify-around text-[11px] font-extrabold print:hidden">
+            <button
+              onClick={() => setActivePortal('public')}
+              className={`px-3 py-1.5 rounded-xl ${activePortal === 'public' ? 'bg-amber-300 text-slate-950' : 'text-slate-300'}`}
+            >
+              Agenda
+            </button>
+            <button
+              onClick={() => (currentAttendee ? setActivePortal('attendee') : setAuthModalMode('attendee'))}
+              className={`px-3 py-1.5 rounded-xl ${activePortal === 'attendee' ? 'bg-emerald-300 text-slate-950' : 'text-slate-300'}`}
+            >
+              {currentAttendee ? 'My Schedule' : 'Sign In'}
+            </button>
+            {currentAdmin && (
+              <button
+                onClick={() => setActivePortal('admin')}
+                className={`px-3 py-1.5 rounded-xl ${activePortal === 'admin' ? 'bg-amber-300 text-slate-950' : 'text-amber-200'}`}
+              >
+                Admin
+              </button>
+            )}
+          </nav>
+
           {/* Footer */}
           <footer className="border-t border-sky-200/15 bg-[#070e22] py-6 px-4 text-xs text-slate-400 print:hidden">
             <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
               <div>Copper Country ISD • {branding.venueName}</div>
               <div className="flex items-center gap-4">
-                <button onClick={() => setActivePortal('public')} className="hover:text-white">Home</button>
-                <button onClick={() => (currentAdmin ? setActivePortal('admin') : setAuthModalMode('admin'))} className="hover:text-amber-300">
+                <button onClick={() => setActivePortal('public')} className="hover:text-white">
+                  Home
+                </button>
+                <button
+                  onClick={() => (currentAdmin ? setActivePortal('admin') : setAuthModalMode('admin'))}
+                  className="hover:text-amber-300"
+                >
                   Admin Login
                 </button>
               </div>
@@ -1506,14 +1917,15 @@ function doPost(e) {
     // =========================================================================
     function GoogleAuthModal({ mode, branding, oauthClientId, onAuthenticated, onClose }) {
       const [email, setEmail] = useState('');
-      const [name, setName] = useState('');
       const [isSubmitting, setIsSubmitting] = useState(false);
       const googleBtnRef = useRef(null);
       const onAuthenticatedRef = useRef(onAuthenticated);
+      const modeRef = useRef(mode);
 
       useEffect(() => {
         onAuthenticatedRef.current = onAuthenticated;
-      }, [onAuthenticated]);
+        modeRef.current = mode;
+      }, [onAuthenticated, mode]);
 
       useEffect(() => {
         if (!oauthClientId || !window.google?.accounts?.id || !googleBtnRef.current) return;
@@ -1522,7 +1934,9 @@ function doPost(e) {
             client_id: oauthClientId,
             callback: (response) => {
               try {
-                const payload = JSON.parse(atob(response.credential.split('.')[1]));
+                const base64Url = response.credential.split('.')[1];
+                const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                const payload = JSON.parse(decodeURIComponent(escape(atob(base64))));
                 onAuthenticatedRef.current(
                   {
                     uid: payload.sub,
@@ -1530,7 +1944,7 @@ function doPost(e) {
                     displayName: payload.name || '',
                     photoURL: payload.picture || ''
                   },
-                  mode
+                  modeRef.current
                 );
               } catch (_) {}
             }
@@ -1541,21 +1955,22 @@ function doPost(e) {
             width: 340
           });
         } catch (_) {}
-      }, [oauthClientId, mode]);
+      }, [oauthClientId]);
 
       const handleEmailSubmit = async (e) => {
         e.preventDefault();
-        if (!email.trim()) return;
+        const cleaned = normalizeEmail(email);
+        if (!cleaned) return;
         setIsSubmitting(true);
         try {
           await onAuthenticatedRef.current(
             {
               uid: `google-${Date.now()}`,
-              email: email.trim(),
-              displayName: name.trim(),
+              email: cleaned,
+              displayName: '',
               photoURL: ''
             },
-            mode
+            modeRef.current
           );
         } finally {
           setIsSubmitting(false);
@@ -1572,10 +1987,10 @@ function doPost(e) {
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1">
                 <div className="inline-flex items-center gap-2 text-xs font-bold text-slate-600">
-                  <GoogleLogoSVG className="w-4 h-4" /> Sign in with Google
+                  <GoogleLogoSVG className="w-4 h-4" /> Google Account Sign-In
                 </div>
                 <h3 className="text-xl font-black text-slate-950">
-                  {mode === 'admin' ? 'Admin Sign-In' : 'Attendee Sign-In'}
+                  {mode === 'admin' ? 'CCISD Admin Sign-In' : 'Sign in with Google'}
                 </h3>
                 <p className="text-xs text-slate-600">
                   Continue to <strong>{branding.title}</strong>
@@ -1587,43 +2002,35 @@ function doPost(e) {
             </div>
 
             {oauthClientId && (
-              <div className="flex justify-center" ref={googleBtnRef}></div>
+              <div className="flex justify-center py-1" ref={googleBtnRef}></div>
             )}
 
             <form onSubmit={handleEmailSubmit} className="space-y-3 text-xs">
               <div>
-                <label className="font-bold text-slate-700 block mb-1">Google Email Address *</label>
+                <label className="font-bold text-slate-700 block mb-1">
+                  {oauthClientId ? 'Or enter your Google Account Email' : 'Google Account Email *'}
+                </label>
                 <input
                   type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@ccisd.org or educator@school.edu"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-950"
-                />
-              </div>
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">Full Name (First-time users)</label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Jane Virtanen"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-950"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-950 focus:outline-none focus:ring-2 focus:ring-slate-900"
                 />
               </div>
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 disabled:opacity-60"
+                className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2.5 disabled:opacity-60"
               >
                 <GoogleLogoSVG className="w-4 h-4" />
-                {isSubmitting ? 'Checking account...' : 'Continue with Google'}
+                {isSubmitting ? 'Verifying with Google Sheet...' : 'Sign in with Google'}
               </button>
             </form>
 
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              Your schedule, room locations, and SCECH check-ins are securely tied to your account email.
+            <p className="text-[11px] text-slate-500 leading-relaxed border-t border-slate-200 pt-3">
+              <strong>Privacy Notice:</strong> Your personalized schedule, room assignments, and SCECH attendance records are tied solely to your Google email for CCISD inservice administration.
             </p>
           </div>
         </div>
@@ -1651,616 +2058,4 @@ function doPost(e) {
 
       return (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-sky-300/30 text-white rounded-3xl max-w-lg w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-start justify-between">
-              <div>
-                <h3 className="text-lg font-black">Complete Your CCISD Profile</h3>
-                <p className="text-xs text-emerald-300 font-semibold">{googleProfile.email}</p>
-              </div>
-              <button onClick={onCancel} className="p-1 text-slate-400 hover:text-white">✕</button>
-            </div>
-            <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
-              <div>
-                <label className="font-bold block mb-1">Full Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-300/30 text-white"
-                />
-              </div>
-              <div>
-                <label className="font-bold text-amber-300 block mb-1">School District *</label>
-                <select
-                  value={district}
-                  onChange={(e) => setDistrict(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-300/30 text-white"
-                >
-                  {CCISD_DISTRICTS.map((d) => (
-                    <option key={d} value={d}>{d}</option>
-                  ))}
-                </select>
-              </div>
-              {formFields.map((field) => {
-                if (field.conditionalOnField && customResponses[field.conditionalOnField] !== field.conditionalValue) {
-                  return null;
-                }
-                return (
-                  <div key={field.id}>
-                    <label className="font-bold block mb-1">
-                      {field.label} {field.required && '*'}
-                    </label>
-                    {field.type === 'select' ? (
-                      <select
-                        required={field.required}
-                        value={customResponses[field.id] || ''}
-                        onChange={(e) => setCustomResponses({ ...customResponses, [field.id]: e.target.value })}
-                        className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-300/30 text-white"
-                      >
-                        <option value="">Select...</option>
-                        {field.options.map((o) => <option key={o} value={o}>{o}</option>)}
-                      </select>
-                    ) : (
-                      <input
-                        type="text"
-                        required={field.required}
-                        value={customResponses[field.id] || ''}
-                        onChange={(e) => setCustomResponses({ ...customResponses, [field.id]: e.target.value })}
-                        className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-300/30 text-white"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-              <button
-                type="submit"
-                disabled={saving}
-                className="w-full py-3 rounded-xl bg-amber-300 text-slate-950 font-black text-sm disabled:opacity-60"
-              >
-                {saving ? 'Saving to Google Sheets...' : 'Save Profile & Open My Schedule'}
-              </button>
-            </form>
-          </div>
-        </div>
-      );
-    }
-
-    // =========================================================================
-    // ATTENDEE PORTAL
-    // =========================================================================
-    function AttendeePortalView({
-      attendee,
-      attendeeTab,
-      setAttendeeTab,
-      sessions,
-      rsvps,
-      checkins,
-      rooms,
-      eventGuide,
-      formFields,
-      onToggleRsvp,
-      onTypedCodeCheckIn,
-      onUpdateOwnProfile
-    }) {
-      const [codeInputs, setCodeInputs] = useState({});
-      const [editName, setEditName] = useState(attendee.name);
-      const [editDistrict, setEditDistrict] = useState(attendee.district);
-      const [editCustom, setEditCustom] = useState(attendee.customResponses || {});
-
-      const myEmail = normalizeEmail(attendee.email);
-      const myRsvps = rsvps.filter((r) => normalizeEmail(r.email) === myEmail || r.userId === attendee.id);
-      const myCheckins = checkins.filter((c) => normalizeEmail(c.email) === myEmail || c.userId === attendee.id);
-
-      return (
-        <div className="space-y-6">
-          <div className="rounded-3xl bg-[#101e42] border border-sky-200/25 p-6 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-xs text-emerald-300 font-bold">{attendee.email}</div>
-              <h2 className="text-2xl font-black">{attendee.name}</h2>
-              <div className="text-xs text-slate-300">{attendee.district}</div>
-            </div>
-            <div className="flex flex-wrap gap-2 text-xs">
-              {[
-                ['my-schedule', `My Schedule (${myRsvps.length})`],
-                ['explore', 'Explore Sessions'],
-                ['guide', 'Rooms & Guide'],
-                ['profile', 'My Profile']
-              ].map(([id, label]) => (
-                <button
-                  key={id}
-                  onClick={() => setAttendeeTab(id)}
-                  className={`px-3.5 py-2 rounded-xl font-extrabold ${
-                    attendeeTab === id ? 'bg-emerald-300 text-slate-950' : 'bg-slate-900 border border-slate-700'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {attendeeTab === 'my-schedule' && (
-            <div className="space-y-3">
-              {myRsvps.length === 0 ? (
-                <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-10 text-center space-y-3">
-                  <p className="text-sm text-slate-300">You haven’t added any sessions yet.</p>
-                  <button
-                    onClick={() => setAttendeeTab('explore')}
-                    className="px-4 py-2 rounded-xl bg-amber-300 text-slate-950 font-extrabold text-xs"
-                  >
-                    Browse Sessions
-                  </button>
-                </div>
-              ) : (
-                myRsvps.map((r) => {
-                  const ses = sessions.find((s) => s.id === r.sessionId);
-                  if (!ses) return null;
-                  const checkedIn = myCheckins.some((c) => c.sessionId === ses.id);
-                  return (
-                    <div
-                      key={ses.id}
-                      className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1">
-                        <div className="text-xs text-amber-300 font-bold">{ses.timeSlot} • {ses.room}</div>
-                        <div className="font-extrabold text-base">{ses.title}</div>
-                        <div className="text-xs text-slate-300">{ses.speaker}</div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        {checkedIn ? (
-                          <span className="px-3 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-bold">
-                            ✓ Attendance Recorded
-                          </span>
-                        ) : (
-                          <>
-                            <input
-                              type="text"
-                              placeholder="6-char code"
-                              value={codeInputs[ses.id] || ''}
-                              onChange={(e) => setCodeInputs({ ...codeInputs, [ses.id]: e.target.value.toUpperCase() })}
-                              className="w-28 px-3 py-2 rounded-xl bg-slate-950 border border-amber-300/40 font-mono uppercase text-white"
-                            />
-                            <button
-                              onClick={() => onTypedCodeCheckIn(ses.id, codeInputs[ses.id] || '')}
-                              className="px-3 py-2 rounded-xl bg-amber-300 text-slate-950 font-extrabold"
-                            >
-                              Check In
-                            </button>
-                          </>
-                        )}
-                        <button
-                          onClick={() => onToggleRsvp(ses.id)}
-                          className="px-3 py-2 rounded-xl bg-rose-500/20 text-rose-200 font-bold"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-
-          {attendeeTab === 'explore' && (
-            <div className="grid md:grid-cols-2 gap-4">
-              {sessions.map((ses) => {
-                const saved = myRsvps.some((r) => r.sessionId === ses.id);
-                return (
-                  <div key={ses.id} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
-                    <div className="text-xs text-amber-300 font-bold">{ses.timeSlot} • {ses.room}</div>
-                    <h3 className="font-extrabold text-base">{ses.title}</h3>
-                    <p className="text-xs text-slate-300">{ses.description}</p>
-                    <button
-                      onClick={() => onToggleRsvp(ses.id)}
-                      className={`px-4 py-2 rounded-xl text-xs font-extrabold ${
-                        saved ? 'bg-rose-500/20 text-rose-200' : 'bg-emerald-400 text-slate-950'
-                      }`}
-                    >
-                      {saved ? 'Remove from Schedule' : '+ Add to My Schedule'}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {attendeeTab === 'guide' && (
-            <div className="grid md:grid-cols-2 gap-4 text-xs">
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-2">
-                <h3 className="text-base font-black text-amber-300">Event Guide</h3>
-                <div><strong>Wi-Fi:</strong> {eventGuide.wifiNetwork} / <code>{eventGuide.wifiPassword}</code></div>
-                <div><strong>Parking:</strong> {eventGuide.parkingInfo}</div>
-                <div><strong>Lunch:</strong> {eventGuide.lunchInfo}</div>
-                <div><strong>SCECHs:</strong> {eventGuide.scechInstructions}</div>
-                <div><strong>Help:</strong> {eventGuide.helpDeskContact}</div>
-              </div>
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-2">
-                <h3 className="text-base font-black text-teal-300">Rooms Directory</h3>
-                {rooms.map((rm) => (
-                  <div key={rm.id} className="p-2.5 rounded-xl bg-slate-950/60 border border-sky-200/10">
-                    <div className="font-bold">{rm.name} ({rm.wing})</div>
-                    <div className="text-slate-300">{rm.notes}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {attendeeTab === 'profile' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                onUpdateOwnProfile({ name: editName, district: editDistrict, customResponses: editCustom });
-              }}
-              className="max-w-lg rounded-2xl bg-[#101e42] border border-sky-200/20 p-6 space-y-4 text-xs"
-            >
-              <h3 className="text-base font-black">Edit My Profile</h3>
-              <div>
-                <label className="font-bold block mb-1">Full Name</label>
-                <input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                />
-              </div>
-              <div>
-                <label className="font-bold block mb-1">District</label>
-                <select
-                  value={editDistrict}
-                  onChange={(e) => setEditDistrict(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                >
-                  {CCISD_DISTRICTS.map((d) => <option key={d} value={d}>{d}</option>)}
-                </select>
-              </div>
-              <button type="submit" className="px-5 py-2.5 rounded-xl bg-amber-300 text-slate-950 font-black">
-                Save Profile Changes
-              </button>
-            </form>
-          )}
-        </div>
-      );
-    }
-
-    // =========================================================================
-    // ADMIN CONSOLE
-    // =========================================================================
-    function AdminConsoleView({
-      currentAdmin,
-      adminTab,
-      setAdminTab,
-      users,
-      sessions,
-      rsvps,
-      checkins,
-      announcements,
-      setAnnouncements,
-      sheetsWebAppUrl,
-      setSheetsWebAppUrl,
-      oauthClientId,
-      setOauthClientId,
-      spreadsheetUrl,
-      syncStatus,
-      lastSyncedAt,
-      onPullFromSheets,
-      onTestLiveUpsert,
-      onAdminAddUser,
-      onAdminDeleteUser,
-      onSyncAnnouncementsOnly,
-      showToast
-    }) {
-      const [newUser, setNewUser] = useState({ name: '', email: '', district: 'Copper Country ISD', role: 'attendee' });
-      const [savingUser, setSavingUser] = useState(false);
-      const [annForm, setAnnForm] = useState({ title: '', message: '', audience: 'All Attendees', urgent: false });
-      const [urlDraft, setUrlDraft] = useState(sheetsWebAppUrl);
-      const [clientIdDraft, setClientIdDraft] = useState(oauthClientId);
-
-      const submitAddUser = async (e) => {
-        e.preventDefault();
-        setSavingUser(true);
-        const ok = await onAdminAddUser(newUser);
-        if (ok) setNewUser({ name: '', email: '', district: 'Copper Country ISD', role: 'attendee' });
-        setSavingUser(false);
-      };
-
-      const publishAnnouncement = async (e) => {
-        e.preventDefault();
-        if (!annForm.title.trim() || !annForm.message.trim()) return;
-        const next = [
-          { ...annForm, id: `ann-${Date.now()}`, createdAt: new Date().toISOString() },
-          ...announcements
-        ];
-        setAnnouncements(next);
-        setAnnForm({ title: '', message: '', audience: 'All Attendees', urgent: false });
-        await onSyncAnnouncementsOnly(next);
-        showToast('Published announcement (Announcements tab synced safely).');
-      };
-
-      const deleteAnnouncement = async (id) => {
-        const next = announcements.filter((a) => a.id !== id);
-        setAnnouncements(next);
-        await onSyncAnnouncementsOnly(next);
-        showToast('Deleted announcement.', 'info');
-      };
-
-      const copyScript = () => {
-        navigator.clipboard?.writeText(buildAutoProvisionAppsScript());
-        showToast('Copied Two-Way Apps Script! Paste into script.google.com and deploy New version.');
-      };
-
-      return (
-        <div className="space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-2xl font-black text-amber-300">CCISD Admin Console</h2>
-              <p className="text-xs text-slate-300">Signed in as {currentAdmin.email}</p>
-            </div>
-            <div className="flex flex-wrap gap-2 text-xs">
-              {[
-                ['overview', 'Overview'],
-                ['users', `Users & Roster (${users.length})`],
-                ['announcements', `Announcements (${announcements.length})`],
-                ['sheets', 'Google OAuth & Sheets']
-              ].map(([id, label]) => (
-                <button
-                  key={id}
-                  onClick={() => setAdminTab(id)}
-                  className={`px-3.5 py-2 rounded-xl font-extrabold ${
-                    adminTab === id ? 'bg-amber-300 text-slate-950' : 'bg-[#101e42] border border-sky-200/20'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {adminTab === 'overview' && (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5">
-                <div className="text-xs text-slate-300">Registered Users</div>
-                <div className="text-3xl font-black text-amber-300 mt-1">{users.length}</div>
-              </div>
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5">
-                <div className="text-xs text-slate-300">Sessions</div>
-                <div className="text-3xl font-black text-teal-300 mt-1">{sessions.length}</div>
-              </div>
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5">
-                <div className="text-xs text-slate-300">Session RSVPs</div>
-                <div className="text-3xl font-black text-sky-300 mt-1">{rsvps.length}</div>
-              </div>
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5">
-                <div className="text-xs text-slate-300">Check-Ins</div>
-                <div className="text-3xl font-black text-emerald-300 mt-1">{checkins.length}</div>
-              </div>
-            </div>
-          )}
-
-          {adminTab === 'users' && (
-            <div className="space-y-4">
-              <form onSubmit={submitAddUser} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 grid sm:grid-cols-5 gap-2.5 text-xs">
-                <input
-                  type="text"
-                  required
-                  placeholder="Full Name"
-                  value={newUser.name}
-                  onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
-                  className="px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                />
-                <input
-                  type="email"
-                  required
-                  placeholder="Email address"
-                  value={newUser.email}
-                  onChange={(e) => setNewUser({ ...newUser, email: e.target.value })}
-                  className="px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                />
-                <select
-                  value={newUser.district}
-                  onChange={(e) => setNewUser({ ...newUser, district: e.target.value })}
-                  className="px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                >
-                  {CCISD_DISTRICTS.map((d) => <option key={d} value={d}>{d}</option>)}
-                </select>
-                <select
-                  value={newUser.role}
-                  onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}
-                  className="px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                >
-                  <option value="attendee">Attendee</option>
-                  <option value="admin">Admin</option>
-                </select>
-                <button
-                  type="submit"
-                  disabled={savingUser}
-                  className="px-4 py-2 rounded-xl bg-amber-300 text-slate-950 font-black disabled:opacity-60"
-                >
-                  {savingUser ? 'Saving...' : '+ Add User'}
-                </button>
-              </form>
-
-              <div className="flex justify-end">
-                <button
-                  onClick={() =>
-                    downloadCsvFile(
-                      'ccisd-users-roster.csv',
-                      ['User ID', 'Name', 'Email', 'Role', 'District', 'Status'],
-                      users.map((u) => [u.id, u.name, u.email, u.role, u.district, u.status])
-                    )
-                  }
-                  className="px-3.5 py-2 rounded-xl bg-emerald-400 text-slate-950 text-xs font-extrabold"
-                >
-                  Export Roster CSV
-                </button>
-              </div>
-
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-sky-200/20 uppercase text-slate-300">
-                    <tr>
-                      <th className="p-3.5">Name</th>
-                      <th className="p-3.5">Email</th>
-                      <th className="p-3.5">Role</th>
-                      <th className="p-3.5">District</th>
-                      <th className="p-3.5 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-sky-200/10">
-                    {users.map((u) => (
-                      <tr key={u.email}>
-                        <td className="p-3.5 font-bold">{u.name}</td>
-                        <td className="p-3.5">{u.email}</td>
-                        <td className="p-3.5 uppercase font-extrabold text-amber-300">{u.role}</td>
-                        <td className="p-3.5">{u.district}</td>
-                        <td className="p-3.5 text-right">
-                          {normalizeEmail(u.email) !== normalizeEmail(currentAdmin.email) && (
-                            <button
-                              onClick={() => onAdminDeleteUser(u)}
-                              className="px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-200 font-bold"
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {adminTab === 'announcements' && (
-            <div className="space-y-4 text-xs">
-              <form onSubmit={publishAnnouncement} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
-                <input
-                  type="text"
-                  placeholder="Headline"
-                  value={annForm.title}
-                  onChange={(e) => setAnnForm({ ...annForm, title: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                />
-                <textarea
-                  rows={2}
-                  placeholder="Message..."
-                  value={annForm.message}
-                  onChange={(e) => setAnnForm({ ...annForm, message: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                />
-                <div className="flex items-center justify-between">
-                  <label className="flex items-center gap-2 font-bold">
-                    <input
-                      type="checkbox"
-                      checked={annForm.urgent}
-                      onChange={(e) => setAnnForm({ ...annForm, urgent: e.target.checked })}
-                    />
-                    Pin to top banner
-                  </label>
-                  <button type="submit" className="px-4 py-2 rounded-xl bg-amber-300 text-slate-950 font-black">
-                    Publish Announcement
-                  </button>
-                </div>
-              </form>
-              {announcements.map((a) => (
-                <div key={a.id} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-4 flex justify-between gap-4">
-                  <div>
-                    <div className="font-extrabold text-sm">{a.title}</div>
-                    <div className="text-slate-300 mt-1">{a.message}</div>
-                  </div>
-                  <button onClick={() => deleteAnnouncement(a.id)} className="text-rose-300 font-bold">
-                    Delete
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {adminTab === 'sheets' && (
-            <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-6 space-y-4 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-lg font-black text-amber-300">Google OAuth & Live Sheets Sync</h3>
-                <span className={`px-3 py-1 rounded-full font-extrabold ${
-                  syncStatus === 'connected' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
-                }`}>
-                  {syncStatus === 'connected' ? `Connected (${lastSyncedAt})` : syncStatus.toUpperCase()}
-                </span>
-              </div>
-
-              <div>
-                <label className="font-bold block mb-1">Google Apps Script Web App URL</label>
-                <input
-                  type="text"
-                  value={urlDraft}
-                  onChange={(e) => setUrlDraft(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-200/25 text-white font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="font-bold block mb-1">Google OAuth Client ID (Optional)</label>
-                <input
-                  type="text"
-                  value={clientIdDraft}
-                  onChange={(e) => setClientIdDraft(e.target.value)}
-                  placeholder="123456-abc.apps.googleusercontent.com"
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-200/25 text-white font-mono"
-                />
-              </div>
-
-              <div className="flex flex-wrap gap-2.5 pt-2">
-                <button
-                  onClick={() => {
-                    const cleanUrl = urlDraft.trim();
-                    const cleanClient = clientIdDraft.trim();
-                    setSheetsWebAppUrl(cleanUrl);
-                    setOauthClientId(cleanClient);
-                    localStorage.setItem(STORAGE_KEY_WEBAPP, cleanUrl);
-                    localStorage.setItem(STORAGE_KEY_CLIENT_ID, cleanClient);
-                    onPullFromSheets();
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-amber-300 text-slate-950 font-black"
-                >
-                  Save & Pull Latest From Sheet
-                </button>
-                <button
-                  onClick={onPullFromSheets}
-                  className="px-4 py-2.5 rounded-xl bg-sky-400 text-slate-950 font-black"
-                >
-                  Pull Latest From Sheet
-                </button>
-                <button
-                  onClick={onTestLiveUpsert}
-                  className="px-4 py-2.5 rounded-xl bg-emerald-400 text-slate-950 font-black"
-                >
-                  Test Live upsertUser Sync
-                </button>
-                <button
-                  onClick={copyScript}
-                  className="px-4 py-2.5 rounded-xl bg-indigo-400 text-slate-950 font-black"
-                >
-                  Copy Two-Way Apps Script
-                </button>
-                {spreadsheetUrl && (
-                  <a
-                    href={spreadsheetUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-4 py-2.5 rounded-xl bg-slate-900 border border-emerald-300/40 text-emerald-200 font-bold"
-                  >
-                    Open Live Google Sheet ↗
-                  </a>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      );
-    }
-
-    const root = ReactDOM.createRoot(document.getElementById('root'));
-    root.render(<App />);
-  </script>
-</body>
-</html>
+          <div className="bg-slate-900 border border-sky-300/3
