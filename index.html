@@ -1891,6 +1891,25 @@
         }
       };
 
+      const handleDeleteUser = async (userToDelete) => {
+        if (!userToDelete) return;
+        const tx = await sendAtomicSheetTransaction('deleteUser', {
+          userId: userToDelete.id,
+          email: userToDelete.email
+        });
+        if (!tx.ok) {
+          showToast(
+            `Could not delete ${userToDelete.email} from Google Sheets: ${tx.error || 'Check connection.'}`,
+            'error'
+          );
+          return;
+        }
+        setUsers((prev) => prev.filter((item) => item.id !== userToDelete.id));
+        setRsvps((prev) => prev.filter((r) => r.userId !== userToDelete.id));
+        setCheckins((prev) => prev.filter((c) => c.userId !== userToDelete.id));
+        showToast(`Deleted ${userToDelete.email} from the site and Google Sheet.`, 'info');
+      };
+
       const handleSignOutGoogle = () => {
         try {
           if (window.google?.accounts?.id?.disableAutoSelect) {
@@ -2668,6 +2687,7 @@
                   setRsvps={setRsvps}
                   onAdminAssignSession={handleAdminAssignSession}
                   onAdminRemoveSessionAssignment={handleAdminRemoveSessionAssignment}
+                  onDeleteUser={handleDeleteUser}
                   checkins={checkins}
                   setCheckins={setCheckins}
                   correctionLogs={correctionLogs}
@@ -4577,6 +4597,7 @@
       setRsvps,
       onAdminAssignSession,
       onAdminRemoveSessionAssignment,
+      onDeleteUser,
       checkins,
       setCheckins,
       correctionLogs,
@@ -4998,12 +5019,7 @@
                                 {u.email !== PRIMARY_ADMIN_EMAIL && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setUsers((prev) => prev.filter((item) => item.id !== u.id));
-                                      setRsvps((prev) => prev.filter((r) => r.userId !== u.id));
-                                      setCheckins((prev) => prev.filter((c) => c.userId !== u.id));
-                                      showToast(`Removed ${u.email}.`, 'info');
-                                    }}
+                                    onClick={() => onDeleteUser(u)}
                                     aria-label={`Remove ${u.name}`}
                                     className="min-h-[44px] min-w-[44px] p-2 rounded-lg text-rose-300 hover:bg-rose-500/20 inline-flex items-center justify-center"
                                   >
@@ -7351,6 +7367,37 @@
         '        uSheet.appendRow(uRow);',
         '      }',
         '      return ContentService.createTextOutput(JSON.stringify({ ok: true, action: "upsertUser" })).setMimeType(ContentService.MimeType.JSON);',
+        '    }',
+        '    if (body.action === "deleteUser") {',
+        '      var targetEmail = String(body.email || "").trim().toLowerCase();',
+        '      var targetId = String(body.userId || "").trim();',
+        '      var duSheet = ss.getSheetByName("Users_Roster");',
+        '      var duData = duSheet.getDataRange().getValues();',
+        '      for (var dui = duData.length - 1; dui >= 1; dui--) {',
+        '        var rowId = String(duData[dui][0] || "").trim();',
+        '        var rowEmail = String(duData[dui][2] || "").trim().toLowerCase();',
+        '        if ((targetId && rowId === targetId) || (targetEmail && rowEmail === targetEmail)) {',
+        '          duSheet.deleteRow(dui + 1);',
+        '        }',
+        '      }',
+        '      var drSheet = ss.getSheetByName("Session_RSVPs");',
+        '      var drData = drSheet.getDataRange().getValues();',
+        '      for (var dri = drData.length - 1; dri >= 1; dri--) {',
+        '        var rEmail = String(drData[dri][1] || "").trim().toLowerCase();',
+        '        var rUid = String(drData[dri][7] || "").trim();',
+        '        if ((targetId && rUid === targetId) || (targetEmail && rEmail === targetEmail)) {',
+        '          drSheet.deleteRow(dri + 1);',
+        '        }',
+        '      }',
+        '      var dcSheet = ss.getSheetByName("Session_CheckIns");',
+        '      var dcData = dcSheet.getDataRange().getValues();',
+        '      for (var dci = dcData.length - 1; dci >= 1; dci--) {',
+        '        var cEmail = String(dcData[dci][3] || "").trim().toLowerCase();',
+        '        if (targetEmail && cEmail === targetEmail) {',
+        '          dcSheet.deleteRow(dci + 1);',
+        '        }',
+        '      }',
+        '      return ContentService.createTextOutput(JSON.stringify({ ok: true, action: "deleteUser" })).setMimeType(ContentService.MimeType.JSON);',
         '    }',
         '    if (body.action === "reserveSession") {',
         '      var rsvpSheet = ss.getSheetByName("Session_RSVPs");',
