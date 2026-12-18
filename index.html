@@ -1809,21 +1809,23 @@
         );
       };
 
-      const handleUpdateOwnProfile = ({ name, district, customResponses }) => {
+      const handleUpdateOwnProfile = async ({ name, district, customResponses }) => {
         if (!currentAttendee) return;
+        const updatedUser = {
+          ...currentAttendee,
+          name: name.trim() || currentAttendee.name,
+          district: district || currentAttendee.district,
+          customResponses: customResponses || currentAttendee.customResponses
+        };
         setUsers((prev) =>
-          prev.map((u) =>
-            u.id === currentAttendee.id
-              ? {
-                  ...u,
-                  name: name.trim() || u.name,
-                  district: district || u.district,
-                  customResponses: customResponses || u.customResponses
-                }
-              : u
-          )
+          prev.map((u) => (u.id === currentAttendee.id ? updatedUser : u))
         );
-        showToast('Saved changes to your personal conference profile.');
+        const tx = await sendAtomicSheetTransaction('upsertUser', { user: updatedUser });
+        if (tx.ok) {
+          showToast('Saved changes to your personal conference profile and synced to Google Sheets.');
+        } else {
+          showToast('Saved locally, but could not sync profile update to Google Sheets.', 'warning');
+        }
       };
 
       const handleSignOutGoogle = () => {
@@ -7323,6 +7325,26 @@
         '        return ContentService.createTextOutput(JSON.stringify({ ok: true, duplicate: true })).setMimeType(ContentService.MimeType.JSON);',
         '      }',
         '      props.setProperty(seenKey, "1");',
+        '    }',
+        '    if (body.action === "upsertUser" && body.user) {',
+        '      var uSheet = ss.getSheetByName("Users_Roster");',
+        '      var u = body.user;',
+        '      var uCustom = u.customResponses || {};',
+        '      var uRow = [u.id || "", u.name || "", String(u.email || "").toLowerCase(), u.role || "attendee", u.district || "", u.status || "confirmed", uCustom.jobRole || "", uCustom.picNumber || "", uCustom.dietary || "", u.registeredAt || new Date().toISOString()];',
+        '      var uData = uSheet.getLastRow() >= 2 ? uSheet.getRange(2, 1, uSheet.getLastRow() - 1, 10).getValues() : [];',
+        '      var foundIdx = -1;',
+        '      for (var ui = 0; ui < uData.length; ui++) {',
+        '        if ((u.id && String(uData[ui][0]) === String(u.id)) || (u.email && String(uData[ui][2]).toLowerCase() === String(u.email).toLowerCase())) {',
+        '          foundIdx = ui + 2;',
+        '          break;',
+        '        }',
+        '      }',
+        '      if (foundIdx > 0) {',
+        '        uSheet.getRange(foundIdx, 1, 1, 10).setValues([uRow]);',
+        '      } else {',
+        '        uSheet.appendRow(uRow);',
+        '      }',
+        '      return ContentService.createTextOutput(JSON.stringify({ ok: true, action: "upsertUser" })).setMimeType(ContentService.MimeType.JSON);',
         '    }',
         '    if (body.action === "reserveSession") {',
         '      var rsvpSheet = ss.getSheetByName("Session_RSVPs");',
