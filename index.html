@@ -429,8 +429,254 @@
       parkingInfo: 'Free parking in the North and West CCISD lots with overflow shuttles.',
       lunchInfo: 'Complimentary buffet lunch served 11:30 AM – 12:45 PM in the Commons.',
       scechInstructions: 'Type the 6-character code shown at the end of each session to verify attendance.',
-      helpDeskContact: 'Lobby Welcome Desk or dsim@copperisd.org'
+      helpDeskContact: 'Lobby Welcome Desk or dsim@copperisd.org',
+      mapTitle: 'CCISD Building & Room Locations Map',
+      mapDataUrl: '',
+      mapFileName: '',
+      mapExternalUrl: ''
     };
+
+    /**
+     * Optimizes an uploaded map file (PNG/JPG/WebP image or PDF) into a portable
+     * data URL so it can be synced through Google Sheets and downloaded by attendees.
+     */
+    function prepareMapFileForUpload(file) {
+      return new Promise((resolve, reject) => {
+        if (!file) {
+          reject(new Error('No file selected.'));
+          return;
+        }
+        const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+        const isImage = file.type.startsWith('image/');
+        if (!isPdf && !isImage) {
+          reject(new Error('Please upload an image (PNG, JPG, WebP) or a PDF file.'));
+          return;
+        }
+        if (isPdf && file.size > 1500 * 1024) {
+          reject(new Error('PDF map is over 1.5 MB. Please upload a smaller PDF/image or paste a Google Drive link below.'));
+          return;
+        }
+
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read the selected file.'));
+        reader.onload = (ev) => {
+          const rawDataUrl = String(ev.target?.result || '');
+          if (isPdf) {
+            resolve({
+              dataUrl: rawDataUrl,
+              fileName: file.name || 'ccisd-room-locations-map.pdf'
+            });
+            return;
+          }
+
+          const img = new window.Image();
+          img.onerror = () => reject(new Error('Could not process map image.'));
+          img.onload = () => {
+            const maxDim = 1800;
+            const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve({ dataUrl: rawDataUrl, fileName: file.name || 'ccisd-room-locations-map.jpg' });
+              return;
+            }
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const compressedUrl = canvas.toDataURL('image/jpeg', 0.85);
+            const cleanBase = (file.name || 'ccisd-room-locations-map').replace(/\.[^.]+$/, '');
+            resolve({
+              dataUrl: compressedUrl,
+              fileName: `${cleanBase}.jpg`
+            });
+          };
+          img.src = rawDataUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    /**
+     * Triggers a reliable browser download of the uploaded Room Locations Map
+     * (converts data URLs to Blob so mobile & desktop browsers download cleanly).
+     */
+    function triggerMapDownload(eventGuide) {
+      if (eventGuide?.mapDataUrl) {
+        try {
+          const parts = eventGuide.mapDataUrl.split(',');
+          const mimeMatch = parts[0].match(/:(.*?);/);
+          const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+          const byteString = atob(parts[1]);
+          const ab = new ArrayBuffer(byteString.length);
+          const ia = new Uint8Array(ab);
+          for (let i = 0; i < byteString.length; i += 1) {
+            ia[i] = byteString.charCodeAt(i);
+          }
+          const blob = new Blob([ab], { type: mime });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          const fallbackExt = mime === 'application/pdf' ? 'pdf' : 'jpg';
+          a.download = eventGuide.mapFileName || `ccisd-room-locations-map.${fallbackExt}`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          return;
+        } catch (_) {
+          const a = document.createElement('a');
+          a.href = eventGuide.mapDataUrl;
+          a.download = eventGuide.mapFileName || 'ccisd-room-locations-map';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          return;
+        }
+      }
+      if (eventGuide?.mapExternalUrl) {
+        window.open(eventGuide.mapExternalUrl, '_blank', 'noopener,noreferrer');
+      }
+    }
+
+    /**
+     * Splits branding, eventGuide, and large mapDataUrl payloads into <=40,000-char
+     * chunks for Google Sheets App_State_JSON (respecting the 50k-char per-cell limit).
+     */
+    function serializeAppStateRows(brandingObj, eventGuideObj) {
+      const now = new Date().toISOString();
+      const { mapDataUrl = '', ...guideMeta } = eventGuideObj || {};
+      const chunkSize = 40000;
+      const chunks = [];
+      for (let i = 0; i < mapDataUrl.length; i += chunkSize) {
+        chunks.push(mapDataUrl.slice(i, i + chunkSize));
+      }
+      const rows = [
+        ['branding', JSON.stringify(brandingObj || {}), now],
+        ['eventGuide_meta', JSON.stringify({ ...guideMeta, mapChunkCount: chunks.length }), now]
+      ];
+      chunks.forEach((chunk, idx) => {
+        rows.push([`eventGuide_map_chunk_${idx}`, chunk, now]);
+      });
+      return rows;
+    }
+
+    function parseAppStateRows(rows) {
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      const map = new Map();
+      rows.forEach((r) => {
+        if (Array.isArray(r) && r[0]) {
+          map.set(String(r[0]).trim(), String(r[1] ?? ''));
+        }
+      });
+      let parsedBranding = null;
+      let parsedGuide = null;
+      if (map.has('branding')) {
+        try {
+          parsedBranding = JSON.parse(map.get('branding'));
+        } catch (_) {}
+      }
+      if (map.has('eventGuide_meta')) {
+        try {
+          const meta = JSON.parse(map.get('eventGuide_meta'));
+          const count = Number(meta?.mapChunkCount || 0);
+          let mapDataUrl = '';
+          for (let i = 0; i < count; i += 1) {
+            mapDataUrl += map.get(`eventGuide_map_chunk_${i}`) || '';
+          }
+          const { mapChunkCount, ...restMeta } = meta || {};
+          parsedGuide = { ...restMeta, mapDataUrl };
+        } catch (_) {}
+      }
+      return { branding: parsedBranding, eventGuide: parsedGuide };
+    }
+
+    function EventGuideMapCard({ eventGuide }) {
+      const hasUploadedMap = Boolean(eventGuide?.mapDataUrl);
+      const hasExternalMap = Boolean(eventGuide?.mapExternalUrl);
+      const hasAnyMap = hasUploadedMap || hasExternalMap;
+      const isImageMap = hasUploadedMap && eventGuide.mapDataUrl.startsWith('data:image/');
+      const isPdfMap = hasUploadedMap && eventGuide.mapDataUrl.startsWith('data:application/pdf');
+
+      return (
+        <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-black uppercase tracking-wider text-teal-300 flex items-center gap-1.5">
+                <NavIcon name="pin" className="w-4 h-4" /> Room Locations Map
+              </div>
+              {hasAnyMap && (
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-300/40 text-emerald-200 text-[11px] font-extrabold">
+                  {isPdfMap ? 'PDF Map Ready' : isImageMap ? 'Map Image Ready' : 'Map Link Ready'}
+                </span>
+              )}
+            </div>
+            <h4 className="text-base font-extrabold text-white">
+              {eventGuide?.mapTitle || 'CCISD Building & Room Locations Map'}
+            </h4>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              {hasAnyMap
+                ? 'Download the official venue map below to view all breakout rooms, entrances, restrooms, and hospitality areas.'
+                : 'The conference building & room locations map will be available to download here once uploaded by CCISD.'}
+            </p>
+          </div>
+
+          {isImageMap && (
+            <div className="rounded-xl overflow-hidden border border-sky-200/25 bg-slate-950 max-h-64 flex items-center justify-center">
+              <img
+                src={eventGuide.mapDataUrl}
+                alt={eventGuide.mapTitle || 'Building & Room Locations Map'}
+                className="w-full max-h-64 object-contain"
+              />
+            </div>
+          )}
+
+          {isPdfMap && (
+            <div className="rounded-xl border border-amber-300/30 bg-slate-950/80 p-4 flex items-center gap-3 text-xs">
+              <span className="px-2.5 py-1.5 rounded-lg bg-amber-300 text-slate-950 font-black">PDF</span>
+              <div className="min-w-0">
+                <div className="font-extrabold text-white truncate">
+                  {eventGuide.mapFileName || 'ccisd-room-locations-map.pdf'}
+                </div>
+                <div className="text-slate-400">Tap below to download & view on your device</div>
+              </div>
+            </div>
+          )}
+
+          {hasAnyMap ? (
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => triggerMapDownload(eventGuide)}
+                className="flex-1 min-w-[180px] px-4 py-3 rounded-xl bg-amber-300 hover:bg-amber-200 text-slate-950 font-black text-xs sm:text-sm shadow-lg transition flex items-center justify-center gap-2"
+              >
+                <span>⬇</span>
+                <span>
+                  {hasUploadedMap
+                    ? `Download Room Map${eventGuide.mapFileName ? ` (${eventGuide.mapFileName})` : ''}`
+                    : 'Open & Download Room Map ↗'}
+                </span>
+              </button>
+              {isImageMap && (
+                <a
+                  href={eventGuide.mapDataUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3.5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-sky-200/30 text-white font-bold text-xs"
+                >
+                  Full Size ↗
+                </a>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-sky-200/20 bg-slate-950/50 p-4 text-center text-xs text-slate-400">
+              Map file not uploaded yet.
+            </div>
+          )}
+        </div>
+      );
+    }
 
     // =========================================================================
     // GOOGLE APPS SCRIPT GENERATOR (COPYABLE FROM ADMIN CONSOLE)
@@ -1346,6 +1592,7 @@ function doPost(e) {
       const [toast, setToast] = useState(null);
 
       const usersRef = useRef(users);
+      const isSavingAppStateRef = useRef(false);
       useEffect(() => {
         usersRef.current = users;
       }, [users]);
@@ -1481,6 +1728,17 @@ function doPost(e) {
                     createdAt: String(r[5] || new Date().toISOString())
                   }))
               );
+            }
+
+            if (!isSavingAppStateRef.current) {
+              const sheetAppState = extractTabRows(data, 'App_State_JSON');
+              const parsedState = parseAppStateRows(sheetAppState);
+              if (parsedState?.branding) {
+                setBranding((prev) => ({ ...prev, ...parsedState.branding }));
+              }
+              if (parsedState?.eventGuide) {
+                setEventGuide((prev) => ({ ...prev, ...parsedState.eventGuide }));
+              }
             }
 
             setSyncStatus('connected');
@@ -1995,6 +2253,36 @@ function doPost(e) {
         });
       };
 
+      const handleSaveBrandingAndGuide = async (
+        nextBranding = branding,
+        nextGuide = eventGuide,
+        customToast = 'Saved Branding, Event Guide & Room Map to Google Sheets!'
+      ) => {
+        setBranding(nextBranding);
+        setEventGuide(nextGuide);
+        isSavingAppStateRef.current = true;
+        try {
+          const rows = serializeAppStateRows(nextBranding, nextGuide);
+          const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+            action: 'syncAllTabs',
+            tabs: {
+              App_State_JSON: {
+                headers: ['Key', 'JSON Value', 'Updated At'],
+                rows
+              }
+            }
+          });
+          if (res.ok) {
+            showToast(customToast);
+            return true;
+          }
+          showToast(`Saved locally, but Google Sheets sync failed (${res.error}).`, 'warning');
+          return false;
+        } finally {
+          isSavingAppStateRef.current = false;
+        }
+      };
+
       const handleTestLiveUpsert = async () => {
         setSyncStatus('syncing');
         const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
@@ -2408,11 +2696,11 @@ function doPost(e) {
                     >
                       <div className="text-xs font-black uppercase tracking-wider text-teal-300 flex items-center gap-2">
                         <span className="w-6 h-6 rounded-lg bg-teal-300 text-slate-950 inline-flex items-center justify-center font-black">2</span>
-                        Find Your Room & Wi-Fi
+                        Event Guide & Room Map
                       </div>
-                      <div className="text-sm font-extrabold text-white">Building Directory & Logistics</div>
+                      <div className="text-sm font-extrabold text-white">Download Map & Wi-Fi Info</div>
                       <p className="text-xs text-slate-300 leading-relaxed">
-                        Check room wings, elevator access, lunch times, and guest Wi-Fi ({eventGuide.wifiNetwork}).
+                        Download the room locations map, check lunch times, and connect to guest Wi-Fi ({eventGuide.wifiNetwork}).
                       </p>
                     </button>
 
@@ -2575,74 +2863,46 @@ function doPost(e) {
                     </div>
                   </section>
 
-                  {/* Room Locations Directory & Event Guide */}
-                  <section id="public-venue-guide" className="grid lg:grid-cols-12 gap-6 scroll-mt-20">
-                    <div className={`lg:col-span-7 rounded-3xl bg-[#101e42]/95 ${cardBorder} p-6 space-y-4 shadow-xl`}>
-                      <div>
-                        <h3 className="text-lg font-black flex items-center gap-2">
-                          <NavIcon name="pin" className="w-5 h-5 text-teal-300" /> Room Locations & Building Directory
-                        </h3>
-                        <p className="text-xs text-slate-300 mt-0.5">{branding.venueName}</p>
+                  {/* Attendee Event Guide & Downloadable Room Locations Map */}
+                  <section id="public-venue-guide" className="scroll-mt-20">
+                    <div className={`rounded-3xl bg-[#101e42]/95 ${cardBorder} p-6 sm:p-7 space-y-5 shadow-xl`}>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-xl font-black flex items-center gap-2">
+                            <NavIcon name="book" className="w-5 h-5 text-amber-300" /> Attendee Event Guide
+                          </h3>
+                          <p className="text-xs text-slate-300 mt-0.5">{branding.venueName}</p>
+                        </div>
                       </div>
-                      <div className="grid sm:grid-cols-2 gap-3 text-xs">
-                        {rooms.map((rm) => {
-                          const roomSessions = sessions.filter(
-                            (s) =>
-                              s.room.toLowerCase() === rm.name.toLowerCase() ||
-                              s.room.toLowerCase().includes(rm.name.split('(')[0].trim().toLowerCase())
-                          );
-                          const hasMine = roomSessions.some((s) => myRsvps.some((r) => r.sessionId === s.id));
-                          return (
-                            <div
-                              key={rm.id}
-                              className={`rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-4 space-y-2 ${
-                                hasMine ? 'ring-2 ring-emerald-400/70' : ''
-                              }`}
-                            >
-                              <div className="font-extrabold text-sm text-white flex items-center justify-between gap-2">
-                                <span>{rm.name}</span>
-                                {hasMine && (
-                                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 text-[10px] font-black">
-                                    ★ YOUR ROOM
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] font-bold text-teal-200">
-                                {rm.wing} • Cap: {rm.capacity}
-                              </div>
-                              <p className="text-slate-300 leading-relaxed">{rm.notes}</p>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
 
-                    <div className={`lg:col-span-5 rounded-3xl bg-[#101e42]/95 ${cardBorder} p-6 space-y-4 shadow-xl`}>
-                      <h3 className="text-lg font-black flex items-center gap-2">
-                        <NavIcon name="book" className="w-5 h-5 text-amber-300" /> Attendee Event Guide
-                      </h3>
-                      <div className="space-y-3 text-xs">
-                        <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
-                          <div className="font-extrabold text-teal-300">Guest Wi-Fi Access</div>
-                          <div>
-                            Network: <strong>{eventGuide.wifiNetwork}</strong> • Password:{' '}
-                            <code className="px-1.5 py-0.5 rounded bg-slate-950 font-mono text-amber-200">
-                              {eventGuide.wifiPassword}
-                            </code>
+                      <div className="grid lg:grid-cols-12 gap-5 items-stretch">
+                        <div className="lg:col-span-6 space-y-3 text-xs">
+                          <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
+                            <div className="font-extrabold text-teal-300">Guest Wi-Fi Access</div>
+                            <div>
+                              Network: <strong>{eventGuide.wifiNetwork}</strong> • Password:{' '}
+                              <code className="px-1.5 py-0.5 rounded bg-slate-950 font-mono text-amber-200">
+                                {eventGuide.wifiPassword}
+                              </code>
+                            </div>
+                          </div>
+                          <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
+                            <div className="font-extrabold text-amber-300">6-Character Session Code & SCECH Credits</div>
+                            <p className="text-slate-200 leading-relaxed">{eventGuide.scechInstructions}</p>
+                          </div>
+                          <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
+                            <div className="font-extrabold text-white">Lunch & Hospitality</div>
+                            <p className="text-slate-200 leading-relaxed">{eventGuide.lunchInfo}</p>
+                          </div>
+                          <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
+                            <div className="font-extrabold text-white">Parking & Help Desk</div>
+                            <p className="text-slate-200 leading-relaxed">{eventGuide.parkingInfo}</p>
+                            <p className="text-slate-400 pt-1">{eventGuide.helpDeskContact}</p>
                           </div>
                         </div>
-                        <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
-                          <div className="font-extrabold text-amber-300">6-Character Session Code & SCECH Credits</div>
-                          <p className="text-slate-200 leading-relaxed">{eventGuide.scechInstructions}</p>
-                        </div>
-                        <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
-                          <div className="font-extrabold text-white">Lunch & Hospitality</div>
-                          <p className="text-slate-200 leading-relaxed">{eventGuide.lunchInfo}</p>
-                        </div>
-                        <div className="rounded-2xl bg-[#091229]/95 border border-sky-200/20 p-3.5 space-y-1">
-                          <div className="font-extrabold text-white">Parking & Help Desk</div>
-                          <p className="text-slate-200 leading-relaxed">{eventGuide.parkingInfo}</p>
-                          <p className="text-slate-400 pt-1">{eventGuide.helpDeskContact}</p>
+
+                        <div className="lg:col-span-6 flex flex-col">
+                          <EventGuideMapCard eventGuide={eventGuide} />
                         </div>
                       </div>
                     </div>
@@ -2726,6 +2986,7 @@ function doPost(e) {
                   onAdminToggleUserRole={handleAdminToggleUserRole}
                   onAdminDeleteUser={handleAdminDeleteUser}
                   onSaveSessionsToSheet={handleSaveSessionsToSheet}
+                  onSaveBrandingAndGuide={handleSaveBrandingAndGuide}
                   onOpenRoomCodeSheet={(s) => setRoomCodeSheetSession(s)}
                   onSyncAnnouncementsOnly={handleSyncAnnouncementsOnly}
                   showToast={showToast}
@@ -2938,7 +3199,7 @@ function doPost(e) {
                 <span className="text-[11px] sm:text-xs leading-tight">My Schedule</span>
               </button>
 
-              {/* 5. Rooms & Guide */}
+              {/* 5. Event Guide & Map */}
               <button
                 type="button"
                 onClick={() => onNavigate('guide')}
@@ -2950,7 +3211,7 @@ function doPost(e) {
                 }`}
               >
                 <NavIcon name="book" className="w-5 h-5 mb-0.5" />
-                <span className="text-[11px] sm:text-xs leading-tight">Rooms/Guide</span>
+                <span className="text-[11px] sm:text-xs leading-tight">Event Guide</span>
               </button>
             </div>
           </div>
@@ -3372,7 +3633,7 @@ function doPost(e) {
                 ['my-schedule', `My Schedule (${myRsvps.length})`, 'star'],
                 ['upcoming', `Upcoming & All Sessions (${sessions.length})`, 'calendar'],
                 ['code-checkin', `Code Check-In (${myCheckins.length})`, 'key'],
-                ['guide', 'Rooms & Event Guide', 'book'],
+                ['guide', 'Attendee Event Guide', 'book'],
                 ['profile', 'My Profile', 'shield']
               ].map(([id, label, ic]) => (
                 <button
@@ -3487,11 +3748,6 @@ function doPost(e) {
 
                   return slotSessions.map((ses) => {
                     const chk = myCheckins.find((c) => c.sessionId === ses.id);
-                    const matchedRoom = rooms.find(
-                      (rm) =>
-                        rm.name.toLowerCase() === ses.room.toLowerCase() ||
-                        ses.room.toLowerCase().includes(rm.name.split('(')[0].trim().toLowerCase())
-                    );
                     return (
                       <div
                         key={ses.id}
@@ -3506,9 +3762,6 @@ function doPost(e) {
                             <span className="font-extrabold text-teal-300 flex items-center gap-1">
                               <NavIcon name="pin" className="w-3.5 h-3.5" /> {ses.room}
                             </span>
-                            {matchedRoom?.wing && (
-                              <span className="text-slate-400">({matchedRoom.wing})</span>
-                            )}
                           </div>
                           <button
                             type="button"
@@ -3804,58 +4057,41 @@ function doPost(e) {
             </div>
           )}
 
-          {/* TAB 4: ROOMS & EVENT GUIDE */}
+          {/* TAB 4: ATTENDEE EVENT GUIDE & DOWNLOADABLE ROOM MAP */}
           {attendeeTab === 'guide' && (
-            <div className="grid md:grid-cols-12 gap-5 text-xs">
-              <div className="md:col-span-5 rounded-3xl bg-[#101e42] border border-sky-200/25 p-6 space-y-3">
-                <h3 className="text-lg font-black text-amber-300">Event Guide & Logistics</h3>
-                <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
-                  <div className="font-extrabold text-teal-300">Guest Wi-Fi</div>
-                  <div>{eventGuide.wifiNetwork} • Password: <code className="text-amber-200 font-mono">{eventGuide.wifiPassword}</code></div>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
-                  <div className="font-extrabold text-white">Lunch & Hospitality</div>
-                  <div className="text-slate-300 leading-relaxed">{eventGuide.lunchInfo}</div>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
-                  <div className="font-extrabold text-white">Parking & Shuttles</div>
-                  <div className="text-slate-300 leading-relaxed">{eventGuide.parkingInfo}</div>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
-                  <div className="font-extrabold text-amber-300">SCECH Attendance</div>
-                  <div className="text-slate-300 leading-relaxed">{eventGuide.scechInstructions}</div>
-                </div>
+            <div className="rounded-3xl bg-[#101e42] border border-sky-200/25 p-6 space-y-5 text-xs shadow-xl">
+              <div>
+                <h3 className="text-lg font-black text-amber-300">Attendee Event Guide & Room Map</h3>
+                <p className="text-slate-300 mt-0.5">
+                  Wi-Fi credentials, day-of logistics, and your downloadable map of breakout room locations.
+                </p>
               </div>
 
-              <div className="md:col-span-7 rounded-3xl bg-[#101e42] border border-sky-200/25 p-6 space-y-3">
-                <h3 className="text-lg font-black text-teal-300">Breakout Rooms Directory</h3>
-                <p className="text-slate-300">Rooms on your personal schedule are highlighted in green.</p>
-                <div className="grid sm:grid-cols-2 gap-3">
-                  {rooms.map((rm) => {
-                    const roomSessions = sessions.filter(
-                      (s) =>
-                        s.room.toLowerCase() === rm.name.toLowerCase() ||
-                        s.room.toLowerCase().includes(rm.name.split('(')[0].trim().toLowerCase())
-                    );
-                    const myRoomSessions = roomSessions.filter((s) => mySessionIds.has(s.id));
-                    return (
-                      <div
-                        key={rm.id}
-                        className={`p-4 rounded-2xl bg-[#091229] border border-sky-200/20 space-y-1.5 ${
-                          myRoomSessions.length > 0 ? 'ring-2 ring-emerald-400/70' : ''
-                        }`}
-                      >
-                        <div className="font-extrabold text-sm text-white">{rm.name}</div>
-                        {myRoomSessions.length > 0 && (
-                          <div className="text-[11px] font-black text-emerald-300">
-                            ★ On Your Schedule ({myRoomSessions.map((s) => s.timeSlot.split('-')[0].trim()).join(', ')})
-                          </div>
-                        )}
-                        <div className="text-teal-200 font-semibold">{rm.wing} • Cap {rm.capacity}</div>
-                        <div className="text-slate-300">{rm.notes}</div>
-                      </div>
-                    );
-                  })}
+              <div className="grid md:grid-cols-12 gap-5 items-stretch">
+                <div className="md:col-span-6 space-y-3">
+                  <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
+                    <div className="font-extrabold text-teal-300">Guest Wi-Fi</div>
+                    <div>
+                      {eventGuide.wifiNetwork} • Password:{' '}
+                      <code className="text-amber-200 font-mono">{eventGuide.wifiPassword}</code>
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
+                    <div className="font-extrabold text-white">Lunch & Hospitality</div>
+                    <div className="text-slate-300 leading-relaxed">{eventGuide.lunchInfo}</div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
+                    <div className="font-extrabold text-white">Parking & Shuttles</div>
+                    <div className="text-slate-300 leading-relaxed">{eventGuide.parkingInfo}</div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-[#091229] border border-sky-200/15 space-y-1">
+                    <div className="font-extrabold text-amber-300">SCECH Attendance</div>
+                    <div className="text-slate-300 leading-relaxed">{eventGuide.scechInstructions}</div>
+                  </div>
+                </div>
+
+                <div className="md:col-span-6 flex flex-col">
+                  <EventGuideMapCard eventGuide={eventGuide} />
                 </div>
               </div>
             </div>
@@ -4137,12 +4373,15 @@ function doPost(e) {
       onAdminToggleUserRole,
       onAdminDeleteUser,
       onSaveSessionsToSheet,
+      onSaveBrandingAndGuide,
       onOpenRoomCodeSheet,
       onSyncAnnouncementsOnly,
       showToast
     }) {
       const [newUser, setNewUser] = useState({ name: '', email: '', district: 'Copper Country ISD', role: 'attendee' });
       const [savingUser, setSavingUser] = useState(false);
+      const [uploadingMap, setUploadingMap] = useState(false);
+      const [savingGuide, setSavingGuide] = useState(false);
       const [rosterSearch, setRosterSearch] = useState('');
       const [newSession, setNewSession] = useState({
         title: '',
@@ -4599,76 +4838,208 @@ function doPost(e) {
           )}
 
           {adminTab === 'branding' && (
-            <div className="grid md:grid-cols-2 gap-4 text-xs">
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
-                <h3 className="text-sm font-black text-amber-300">Branding Studio</h3>
-                <div>
-                  <label className="font-bold block mb-1">Conference Title</label>
-                  <input
-                    value={branding.title}
-                    onChange={(e) => setBranding({ ...branding, title: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
+            <div className="space-y-5 text-xs">
+              <div className="grid md:grid-cols-2 gap-4">
+                <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
+                  <h3 className="text-sm font-black text-amber-300">Branding Studio</h3>
+                  <div>
+                    <label className="font-bold block mb-1">Conference Title</label>
+                    <input
+                      value={branding.title}
+                      onChange={(e) => setBranding({ ...branding, title: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Subtitle</label>
+                    <input
+                      value={branding.subtitle}
+                      onChange={(e) => setBranding({ ...branding, subtitle: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Date Display</label>
+                    <input
+                      value={branding.dateDisplay}
+                      onChange={(e) => setBranding({ ...branding, dateDisplay: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Venue Line</label>
+                    <input
+                      value={branding.venueName}
+                      onChange={(e) => setBranding({ ...branding, venueName: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="font-bold block mb-1">Subtitle</label>
-                  <input
-                    value={branding.subtitle}
-                    onChange={(e) => setBranding({ ...branding, subtitle: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold block mb-1">Date Display</label>
-                  <input
-                    value={branding.dateDisplay}
-                    onChange={(e) => setBranding({ ...branding, dateDisplay: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold block mb-1">Venue Line</label>
-                  <input
-                    value={branding.venueName}
-                    onChange={(e) => setBranding({ ...branding, venueName: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
+
+                <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
+                  <h3 className="text-sm font-black text-teal-300">Event Guide Logistics</h3>
+                  <div>
+                    <label className="font-bold block mb-1">Wi-Fi Network</label>
+                    <input
+                      value={eventGuide.wifiNetwork}
+                      onChange={(e) => setEventGuide({ ...eventGuide, wifiNetwork: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Wi-Fi Password</label>
+                    <input
+                      value={eventGuide.wifiPassword}
+                      onChange={(e) => setEventGuide({ ...eventGuide, wifiPassword: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Lunch Info</label>
+                    <input
+                      value={eventGuide.lunchInfo}
+                      onChange={(e) => setEventGuide({ ...eventGuide, lunchInfo: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold block mb-1">Parking Info</label>
+                    <input
+                      value={eventGuide.parkingInfo}
+                      onChange={(e) => setEventGuide({ ...eventGuide, parkingInfo: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    />
+                  </div>
                 </div>
               </div>
 
-              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
-                <h3 className="text-sm font-black text-teal-300">Event Guide Logistics</h3>
-                <div>
-                  <label className="font-bold block mb-1">Wi-Fi Network</label>
-                  <input
-                    value={eventGuide.wifiNetwork}
-                    onChange={(e) => setEventGuide({ ...eventGuide, wifiNetwork: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
+              {/* Uploadable Room Locations Map for Attendee Event Guide */}
+              <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-black text-amber-300">
+                      Attendee Event Guide — Room Locations Map Upload
+                    </h3>
+                    <p className="text-slate-300 mt-0.5">
+                      Upload a building map image (PNG, JPG, WebP) or PDF that attendees can preview and download from the Event Guide.
+                    </p>
+                  </div>
+                  {eventGuide.mapDataUrl && (
+                    <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-300/40 text-emerald-200 font-extrabold">
+                      Uploaded: {eventGuide.mapFileName || 'Room Map'}
+                    </span>
+                  )}
                 </div>
-                <div>
-                  <label className="font-bold block mb-1">Wi-Fi Password</label>
-                  <input
-                    value={eventGuide.wifiPassword}
-                    onChange={(e) => setEventGuide({ ...eventGuide, wifiPassword: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
+
+                <div className="grid md:grid-cols-2 gap-4 items-start">
+                  <div className="space-y-3">
+                    <div>
+                      <label className="font-bold block mb-1">Map Title Shown in Event Guide</label>
+                      <input
+                        type="text"
+                        value={eventGuide.mapTitle || ''}
+                        onChange={(e) => setEventGuide({ ...eventGuide, mapTitle: e.target.value })}
+                        placeholder="CCISD Building & Room Locations Map"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label className="px-4 py-2.5 rounded-xl bg-amber-300 hover:bg-amber-200 text-slate-950 font-black cursor-pointer inline-flex items-center gap-2">
+                        <span>{uploadingMap ? 'Uploading & Syncing Map...' : 'Upload Map File (Image or PDF)'}</span>
+                        <input
+                          type="file"
+                          accept="image/*,application/pdf,.pdf"
+                          disabled={uploadingMap}
+                          className="hidden"
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!file) return;
+                            setUploadingMap(true);
+                            try {
+                              const { dataUrl, fileName } = await prepareMapFileForUpload(file);
+                              const nextGuide = {
+                                ...eventGuide,
+                                mapDataUrl: dataUrl,
+                                mapFileName: fileName
+                              };
+                              await onSaveBrandingAndGuide(
+                                branding,
+                                nextGuide,
+                                `Uploaded "${fileName}" & synced Room Map to Google Sheets!`
+                              );
+                            } catch (err) {
+                              showToast(err?.message || 'Could not upload map file.', 'error');
+                            } finally {
+                              setUploadingMap(false);
+                            }
+                          }}
+                        />
+                      </label>
+
+                      {(eventGuide.mapDataUrl || eventGuide.mapExternalUrl) && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => triggerMapDownload(eventGuide)}
+                            className="px-3.5 py-2.5 rounded-xl bg-emerald-400 text-slate-950 font-extrabold"
+                          >
+                            Test Download
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextGuide = {
+                                ...eventGuide,
+                                mapDataUrl: '',
+                                mapFileName: '',
+                                mapExternalUrl: ''
+                              };
+                              await onSaveBrandingAndGuide(
+                                branding,
+                                nextGuide,
+                                'Removed Room Locations Map from Event Guide.'
+                              );
+                            }}
+                            className="px-3.5 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold"
+                          >
+                            Remove Map
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="font-bold block mb-1 text-slate-300">
+                        Optional: External Map URL (Google Drive / PDF Link)
+                      </label>
+                      <input
+                        type="url"
+                        value={eventGuide.mapExternalUrl || ''}
+                        onChange={(e) => setEventGuide({ ...eventGuide, mapExternalUrl: e.target.value })}
+                        placeholder="https://drive.google.com/..."
+                        className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <EventGuideMapCard eventGuide={eventGuide} />
                 </div>
-                <div>
-                  <label className="font-bold block mb-1">Lunch Info</label>
-                  <input
-                    value={eventGuide.lunchInfo}
-                    onChange={(e) => setEventGuide({ ...eventGuide, lunchInfo: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="font-bold block mb-1">Parking Info</label>
-                  <input
-                    value={eventGuide.parkingInfo}
-                    onChange={(e) => setEventGuide({ ...eventGuide, parkingInfo: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
-                  />
+
+                <div className="pt-2 border-t border-sky-200/15 flex justify-end">
+                  <button
+                    type="button"
+                    disabled={savingGuide}
+                    onClick={async () => {
+                      setSavingGuide(true);
+                      await onSaveBrandingAndGuide(branding, eventGuide);
+                      setSavingGuide(false);
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-teal-300 hover:bg-teal-200 text-slate-950 font-black disabled:opacity-60"
+                  >
+                    {savingGuide ? 'Syncing to Google Sheet...' : 'Save Branding, Guide & Map to Sheet'}
+                  </button>
                 </div>
               </div>
             </div>
