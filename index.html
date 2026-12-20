@@ -88,6 +88,19 @@
         .trim();
     }
 
+    /**
+     * Safely decodes a Google Identity Services JWT credential payload (UTF-8 safe).
+     */
+    function decodeGoogleJwt(token) {
+      const base64Url = String(token || '').split('.')[1];
+      if (!base64Url) throw new Error('Invalid Google ID token.');
+      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+      const binary = atob(padded);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes));
+    }
+
     function isAdminRoleValue(value) {
       const r = cleanText(value).toLowerCase();
       return r === 'admin' || r === 'administrator' || r === 'co-admin' || r === 'superadmin';
@@ -202,6 +215,68 @@
       if (Array.isArray(tabObj.data)) return tabObj.data;
       if (Array.isArray(tabObj.records)) return tabObj.records;
       return null;
+    }
+
+    /**
+     * Splits branding, eventGuide, authSettings (OAuth Client ID), and large mapDataUrl
+     * payloads into <=40,000-char chunks for Google Sheets App_State_JSON
+     * (respecting the 50k-char per-cell limit).
+     */
+    function serializeAppStateRows(brandingObj, eventGuideObj, authSettingsObj = null) {
+      const now = new Date().toISOString();
+      const { mapDataUrl = '', ...guideMeta } = eventGuideObj || {};
+      const chunkSize = 40000;
+      const chunks = [];
+      for (let i = 0; i < mapDataUrl.length; i += chunkSize) {
+        chunks.push(mapDataUrl.slice(i, i + chunkSize));
+      }
+      const rows = [
+        ['branding', JSON.stringify(brandingObj || {}), now],
+        ['eventGuide_meta', JSON.stringify({ ...guideMeta, mapChunkCount: chunks.length }), now]
+      ];
+      if (authSettingsObj && typeof authSettingsObj === 'object') {
+        rows.push(['authSettings', JSON.stringify(authSettingsObj), now]);
+      }
+      chunks.forEach((chunk, idx) => {
+        rows.push([`eventGuide_map_chunk_${idx}`, chunk, now]);
+      });
+      return rows;
+    }
+
+    function parseAppStateRows(rows) {
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      const map = new Map();
+      rows.forEach((r) => {
+        if (Array.isArray(r) && r[0]) {
+          map.set(String(r[0]).trim(), String(r[1] ?? ''));
+        }
+      });
+      let parsedBranding = null;
+      let parsedGuide = null;
+      let parsedAuthSettings = null;
+      if (map.has('branding')) {
+        try {
+          parsedBranding = JSON.parse(map.get('branding'));
+        } catch (_) {}
+      }
+      if (map.has('eventGuide_meta')) {
+        try {
+          const meta = JSON.parse(map.get('eventGuide_meta'));
+          const count = Number(meta?.mapChunkCount || 0);
+          let mapDataUrl = '';
+          for (let i = 0; i < count; i += 1) {
+            mapDataUrl += map.get(`eventGuide_map_chunk_${i}`) || '';
+          }
+          const { mapChunkCount, ...restMeta } = meta || {};
+          parsedGuide = { ...restMeta, mapDataUrl };
+        } catch (_) {}
+      }
+      if (map.has('authSettings')) {
+        try {
+          parsedAuthSettings = JSON.parse(map.get('authSettings'));
+        } catch (_) {}
+      }
+      return { branding: parsedBranding, eventGuide: parsedGuide, authSettings: parsedAuthSettings };
     }
 
     /**
@@ -737,58 +812,6 @@
       if (eventGuide?.mapExternalUrl) {
         window.open(eventGuide.mapExternalUrl, '_blank', 'noopener,noreferrer');
       }
-    }
-
-    /**
-     * Splits branding, eventGuide, and large mapDataUrl payloads into <=40,000-char
-     * chunks for Google Sheets App_State_JSON (respecting the 50k-char per-cell limit).
-     */
-    function serializeAppStateRows(brandingObj, eventGuideObj) {
-      const now = new Date().toISOString();
-      const { mapDataUrl = '', ...guideMeta } = eventGuideObj || {};
-      const chunkSize = 40000;
-      const chunks = [];
-      for (let i = 0; i < mapDataUrl.length; i += chunkSize) {
-        chunks.push(mapDataUrl.slice(i, i + chunkSize));
-      }
-      const rows = [
-        ['branding', JSON.stringify(brandingObj || {}), now],
-        ['eventGuide_meta', JSON.stringify({ ...guideMeta, mapChunkCount: chunks.length }), now]
-      ];
-      chunks.forEach((chunk, idx) => {
-        rows.push([`eventGuide_map_chunk_${idx}`, chunk, now]);
-      });
-      return rows;
-    }
-
-    function parseAppStateRows(rows) {
-      if (!Array.isArray(rows) || rows.length === 0) return null;
-      const map = new Map();
-      rows.forEach((r) => {
-        if (Array.isArray(r) && r[0]) {
-          map.set(String(r[0]).trim(), String(r[1] ?? ''));
-        }
-      });
-      let parsedBranding = null;
-      let parsedGuide = null;
-      if (map.has('branding')) {
-        try {
-          parsedBranding = JSON.parse(map.get('branding'));
-        } catch (_) {}
-      }
-      if (map.has('eventGuide_meta')) {
-        try {
-          const meta = JSON.parse(map.get('eventGuide_meta'));
-          const count = Number(meta?.mapChunkCount || 0);
-          let mapDataUrl = '';
-          for (let i = 0; i < count; i += 1) {
-            mapDataUrl += map.get(`eventGuide_map_chunk_${i}`) || '';
-          }
-          const { mapChunkCount, ...restMeta } = meta || {};
-          parsedGuide = { ...restMeta, mapDataUrl };
-        } catch (_) {}
-      }
-      return { branding: parsedBranding, eventGuide: parsedGuide };
     }
 
     function EventGuideMapCard({ eventGuide }) {
@@ -1801,6 +1824,8 @@ function doPost(e) {
       const [oauthClientId, setOauthClientId] = useState(
         () => localStorage.getItem(STORAGE_KEY_CLIENT_ID) || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
       );
+      const [allowUnverifiedFallback, setAllowUnverifiedFallback] = useState(false);
+      const [hasLoadedSheetConfig, setHasLoadedSheetConfig] = useState(false);
       const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
       const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'outdated_script' | 'error'
       const [syncDiagnostic, setSyncDiagnostic] = useState('');
@@ -1871,6 +1896,9 @@ function doPost(e) {
           if (parsed.eventGuide && typeof parsed.eventGuide === 'object') {
             setEventGuide((prev) => ({ ...prev, ...parsed.eventGuide }));
           }
+          if (typeof parsed.allowUnverifiedFallback === 'boolean') {
+            setAllowUnverifiedFallback(parsed.allowUnverifiedFallback);
+          }
         } catch (_) {}
       }, []);
 
@@ -1879,10 +1907,20 @@ function doPost(e) {
         try {
           localStorage.setItem(
             STORAGE_KEY_STATE,
-            JSON.stringify({ users, sessions, rsvps, checkins, announcements, rooms, branding, eventGuide })
+            JSON.stringify({
+              users,
+              sessions,
+              rsvps,
+              checkins,
+              announcements,
+              rooms,
+              branding,
+              eventGuide,
+              allowUnverifiedFallback
+            })
           );
         } catch (_) {}
-      }, [users, sessions, rsvps, checkins, announcements, rooms, branding, eventGuide]);
+      }, [users, sessions, rsvps, checkins, announcements, rooms, branding, eventGuide, allowUnverifiedFallback]);
 
       useEffect(() => {
         if (googleSession) localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(googleSession));
@@ -1997,14 +2035,33 @@ function doPost(e) {
               if (parsedState?.eventGuide) {
                 setEventGuide((prev) => ({ ...prev, ...parsedState.eventGuide }));
               }
+              if (parsedState?.authSettings && typeof parsedState.authSettings === 'object') {
+                const syncedClientId = cleanText(parsedState.authSettings.oauthClientId);
+                if (syncedClientId) {
+                  setOauthClientId(syncedClientId);
+                  try {
+                    localStorage.setItem(STORAGE_KEY_CLIENT_ID, syncedClientId);
+                  } catch (_) {}
+                } else if (parsedState.authSettings.oauthClientId === '' && !DEFAULT_GOOGLE_OAUTH_CLIENT_ID) {
+                  setOauthClientId('');
+                  try {
+                    localStorage.removeItem(STORAGE_KEY_CLIENT_ID);
+                  } catch (_) {}
+                }
+                if (typeof parsedState.authSettings.allowUnverifiedFallback === 'boolean') {
+                  setAllowUnverifiedFallback(parsedState.authSettings.allowUnverifiedFallback);
+                }
+              }
             }
 
+            setHasLoadedSheetConfig(true);
             setSyncStatus('connected');
             setSyncDiagnostic('');
             setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
             if (!silent) showToast('Synced latest registrations & session RSVPs from your Master Google Sheet!');
             return true;
           } catch (err) {
+            setHasLoadedSheetConfig(true);
             setSyncStatus('error');
             setSyncDiagnostic(err?.message || 'Failed to fetch from Google Apps Script');
             if (!silent) showToast(`Sync failed: ${err?.message || 'Failed to fetch'}`, 'error');
@@ -2131,7 +2188,7 @@ function doPost(e) {
         }
       };
 
-      // Sign-in handler with live Google Sheet lookup before showing onboarding
+      // Sign-in handler with live Google Sheet lookup & Google OAuth verification check
       const handleGoogleAuthSuccess = async (googleProfile, mode = 'attendee') => {
         const cleanEmail = normalizeEmail(googleProfile?.email);
         if (!cleanEmail) {
@@ -2140,6 +2197,39 @@ function doPost(e) {
         }
 
         const isPrimaryAdminEmail = isSeededAdminEmail(cleanEmail);
+        const isOAuthConfigured = Boolean(cleanText(oauthClientId));
+        const isGoogleVerified = Boolean(googleProfile?.googleVerified);
+
+        // Enforce real Google OAuth verification whenever a Client ID is configured
+        if (isOAuthConfigured && !isGoogleVerified) {
+          if (mode === 'admin' || !allowUnverifiedFallback) {
+            showToast(
+              'Please use the official "Sign in with Google" button so Google can verify your account.',
+              'error'
+            );
+            return false;
+          }
+        }
+
+        // Before OAuth is configured, block unverified guest sign-ins unless fallback is explicitly enabled,
+        // while allowing seeded primary/secondary admins to enter Admin Console and configure the Client ID.
+        if (!isOAuthConfigured && !isGoogleVerified) {
+          if (mode === 'admin' && !isPrimaryAdminEmail) {
+            showToast(
+              'Real Google Sign-In is not configured yet. Only a primary admin can sign in to complete Google OAuth setup.',
+              'error'
+            );
+            return false;
+          }
+          if (mode !== 'admin' && !allowUnverifiedFallback) {
+            showToast(
+              'Google Sign-In verification is not yet configured by the conference admin.',
+              'warning'
+            );
+            return false;
+          }
+        }
+
         const normalizedGoogle = {
           uid: googleProfile.uid || `google-${Date.now()}`,
           email: cleanEmail,
@@ -2147,7 +2237,8 @@ function doPost(e) {
             cleanText(googleProfile.displayName) ||
             cleanEmail.split('@')[0].replace(/[._-]+/g, ' '),
           photoURL: googleProfile.photoURL || '',
-          authProvider: googleProfile.authProvider || 'google.com'
+          authProvider: isGoogleVerified ? 'google.com' : 'email-fallback',
+          googleVerified: isGoogleVerified
         };
 
         let existingUser = usersRef.current.find((u) => normalizeEmail(u.email) === cleanEmail);
@@ -2176,7 +2267,13 @@ function doPost(e) {
         if (existingUser) {
           const resolvedRole =
             isPrimaryAdminEmail || isAdminRoleValue(existingUser.role) ? 'admin' : 'attendee';
-          const normalizedExisting = { ...existingUser, email: cleanEmail, role: resolvedRole };
+          const normalizedExisting = {
+            ...existingUser,
+            email: cleanEmail,
+            role: resolvedRole,
+            photoURL: normalizedGoogle.photoURL || existingUser.photoURL || '',
+            googleVerified: isGoogleVerified || Boolean(existingUser.googleVerified)
+          };
 
           setUsers((prev) => {
             const has = prev.some((u) => normalizeEmail(u.email) === cleanEmail);
@@ -2214,8 +2311,9 @@ function doPost(e) {
             email: cleanEmail,
             role: 'admin',
             district: 'Copper Country ISD',
-            authProvider: 'google.com',
-            googleVerified: true,
+            authProvider: isGoogleVerified ? 'google.com' : 'email-fallback',
+            photoURL: normalizedGoogle.photoURL || '',
+            googleVerified: isGoogleVerified,
             status: 'confirmed',
             registeredAt: new Date().toISOString(),
             customResponses: {}
@@ -2249,10 +2347,10 @@ function doPost(e) {
           email: cleanEmail,
           role: isSeededAdminEmail(cleanEmail) ? 'admin' : 'attendee',
           district,
-          authProvider: 'google.com',
+          authProvider: pendingOnboarding.googleVerified ? 'google.com' : 'email-fallback',
           googleUid: pendingOnboarding.uid,
           photoURL: pendingOnboarding.photoURL || '',
-          googleVerified: true,
+          googleVerified: Boolean(pendingOnboarding.googleVerified),
           status: 'confirmed',
           registeredAt: new Date().toISOString(),
           customResponses
@@ -2533,13 +2631,14 @@ function doPost(e) {
       const handleSaveBrandingAndGuide = async (
         nextBranding = branding,
         nextGuide = eventGuide,
-        customToast = 'Saved Branding, Event Guide & Room Map to Google Sheets!'
+        customToast = 'Saved Branding, Event Guide & Room Map to Google Sheets!',
+        nextAuthSettings = { oauthClientId, allowUnverifiedFallback }
       ) => {
         setBranding(nextBranding);
         setEventGuide(nextGuide);
         isSavingAppStateRef.current = true;
         try {
-          const rows = serializeAppStateRows(nextBranding, nextGuide);
+          const rows = serializeAppStateRows(nextBranding, nextGuide, nextAuthSettings);
           const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
             action: 'syncAllTabs',
             tabs: {
@@ -2558,6 +2657,52 @@ function doPost(e) {
         } finally {
           isSavingAppStateRef.current = false;
         }
+      };
+
+      const handleSaveAuthSettings = async ({ webAppUrl, clientId, allowFallback }) => {
+        const cleanUrl = cleanText(webAppUrl);
+        const cleanClient = cleanText(clientId);
+        const nextFallback = Boolean(allowFallback);
+
+        setSheetsWebAppUrl(cleanUrl);
+        setOauthClientId(cleanClient);
+        setAllowUnverifiedFallback(nextFallback);
+
+        try {
+          localStorage.setItem(STORAGE_KEY_WEBAPP, cleanUrl);
+          if (cleanClient) localStorage.setItem(STORAGE_KEY_CLIENT_ID, cleanClient);
+          else localStorage.removeItem(STORAGE_KEY_CLIENT_ID);
+        } catch (_) {}
+
+        isSavingAppStateRef.current = true;
+        try {
+          const rows = serializeAppStateRows(branding, eventGuide, {
+            oauthClientId: cleanClient,
+            allowUnverifiedFallback: nextFallback
+          });
+          const res = await sendAtomicSheetTransaction(cleanUrl, {
+            action: 'syncAllTabs',
+            tabs: {
+              App_State_JSON: {
+                headers: ['Key', 'JSON Value', 'Updated At'],
+                rows
+              }
+            }
+          });
+          if (res.ok) {
+            showToast(
+              cleanClient
+                ? 'Saved & synced Real Google OAuth Client ID to your Master Sheet! All users will now sign in with real Google verification.'
+                : 'Saved Google Sheets & sign-in settings to your Master Sheet.'
+            );
+          } else {
+            showToast(`Saved on this device, but could not sync OAuth settings to Sheet (${res.error}).`, 'warning');
+          }
+        } finally {
+          isSavingAppStateRef.current = false;
+        }
+
+        await pullFromGoogleSheets(true);
       };
 
       const handleTestLiveUpsert = async () => {
@@ -3256,6 +3401,8 @@ function doPost(e) {
                   setSheetsWebAppUrl={setSheetsWebAppUrl}
                   oauthClientId={oauthClientId}
                   setOauthClientId={setOauthClientId}
+                  allowUnverifiedFallback={allowUnverifiedFallback}
+                  onSaveAuthSettings={handleSaveAuthSettings}
                   spreadsheetUrl={spreadsheetUrl}
                   syncStatus={syncStatus}
                   syncDiagnostic={syncDiagnostic}
@@ -3328,6 +3475,8 @@ function doPost(e) {
               mode={authModalMode}
               branding={branding}
               oauthClientId={oauthClientId}
+              allowUnverifiedFallback={allowUnverifiedFallback}
+              hasLoadedSheetConfig={hasLoadedSheetConfig}
               onAuthenticated={handleGoogleAuthSuccess}
               onClose={() => setAuthModalMode(null)}
             />
@@ -3500,51 +3649,134 @@ function doPost(e) {
     }
 
     // =========================================================================
-    // CLEAN GOOGLE SIGN-IN MODAL (NO QUICK TEST ACCOUNTS / NO HELP DESK SECTION)
+    // REAL GOOGLE OAUTH SIGN-IN MODAL (ENFORCES VERIFIED GOOGLE ACCOUNTS)
     // =========================================================================
-    function GoogleAuthModal({ mode, branding, oauthClientId, onAuthenticated, onClose }) {
+    function GoogleAuthModal({
+      mode,
+      branding,
+      oauthClientId,
+      allowUnverifiedFallback,
+      hasLoadedSheetConfig,
+      onAuthenticated,
+      onClose
+    }) {
       const [email, setEmail] = useState('');
       const [isSubmitting, setIsSubmitting] = useState(false);
+      const [gisState, setGisState] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'error'
+      const [gisError, setGisError] = useState('');
       const googleBtnRef = useRef(null);
       const onAuthenticatedRef = useRef(onAuthenticated);
       const modeRef = useRef(mode);
+
+      const cleanClientId = cleanText(oauthClientId);
+      const isOAuthConfigured = Boolean(cleanClientId);
 
       useEffect(() => {
         onAuthenticatedRef.current = onAuthenticated;
         modeRef.current = mode;
       }, [onAuthenticated, mode]);
 
+      // Wait for Google Identity Services script to finish loading, then render real Google Sign-In button
       useEffect(() => {
-        if (!oauthClientId || !window.google?.accounts?.id || !googleBtnRef.current) return;
-        try {
-          window.google.accounts.id.initialize({
-            client_id: oauthClientId,
-            callback: (response) => {
-              try {
-                const base64Url = response.credential.split('.')[1];
-                const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-                const payload = JSON.parse(decodeURIComponent(escape(atob(base64))));
-                onAuthenticatedRef.current(
-                  {
-                    uid: payload.sub,
-                    email: payload.email,
-                    displayName: payload.name || '',
-                    photoURL: payload.picture || ''
-                  },
-                  modeRef.current
-                );
-              } catch (_) {}
-            }
-          });
-          window.google.accounts.id.renderButton(googleBtnRef.current, {
-            theme: 'outline',
-            size: 'large',
-            width: 340
-          });
-        } catch (_) {}
-      }, [oauthClientId]);
+        if (!isOAuthConfigured) {
+          setGisState('idle');
+          return undefined;
+        }
 
-      const handleEmailSubmit = async (e) => {
+        let cancelled = false;
+        let attempts = 0;
+        setGisState('loading');
+        setGisError('');
+
+        const tryInitGoogleButton = () => {
+          if (cancelled) return true;
+          if (!window.google?.accounts?.id || !googleBtnRef.current) {
+            return false;
+          }
+          try {
+            window.google.accounts.id.initialize({
+              client_id: cleanClientId,
+              ux_mode: 'popup',
+              auto_select: false,
+              callback: async (response) => {
+                if (!response?.credential) {
+                  setGisError('Google did not return a verified sign-in token. Please try again.');
+                  return;
+                }
+                setIsSubmitting(true);
+                setGisError('');
+                try {
+                  const payload = decodeGoogleJwt(response.credential);
+                  if (!payload?.email) {
+                    throw new Error('Google account email was missing from the verified token.');
+                  }
+                  if (payload.email_verified === false) {
+                    throw new Error('Your Google account email is not verified.');
+                  }
+                  await onAuthenticatedRef.current(
+                    {
+                      uid: payload.sub,
+                      email: payload.email,
+                      displayName: payload.name || '',
+                      photoURL: payload.picture || '',
+                      authProvider: 'google.com',
+                      googleVerified: true
+                    },
+                    modeRef.current
+                  );
+                } catch (err) {
+                  console.error('Google OAuth callback error:', err);
+                  setGisError(err?.message || 'Could not verify your Google Sign-In token.');
+                } finally {
+                  setIsSubmitting(false);
+                }
+              }
+            });
+            googleBtnRef.current.innerHTML = '';
+            window.google.accounts.id.renderButton(googleBtnRef.current, {
+              type: 'standard',
+              theme: 'filled_blue',
+              size: 'large',
+              text: 'signin_with',
+              shape: 'rectangular',
+              width: 320
+            });
+            setGisState('ready');
+            return true;
+          } catch (err) {
+            console.error('Google Identity Services init failed:', err);
+            setGisState('error');
+            setGisError(
+              'Could not initialize Google Sign-In. Check that your Google OAuth Client ID and Authorized JavaScript Origin match this website.'
+            );
+            return true;
+          }
+        };
+
+        if (tryInitGoogleButton()) return undefined;
+
+        const timer = setInterval(() => {
+          attempts += 1;
+          if (tryInitGoogleButton()) {
+            clearInterval(timer);
+          } else if (attempts >= 40) {
+            clearInterval(timer);
+            if (!cancelled) {
+              setGisState('error');
+              setGisError(
+                'Google Sign-In failed to load. Please disable pop-up/script blockers or check if accounts.google.com is reachable on your network.'
+              );
+            }
+          }
+        }, 250);
+
+        return () => {
+          cancelled = true;
+          clearInterval(timer);
+        };
+      }, [isOAuthConfigured, cleanClientId, mode]);
+
+      const handleManualEmailSubmit = async (e) => {
         e.preventDefault();
         const cleaned = normalizeEmail(email);
         if (!cleaned) return;
@@ -3552,10 +3784,12 @@ function doPost(e) {
         try {
           await onAuthenticatedRef.current(
             {
-              uid: `google-${Date.now()}`,
+              uid: `email-${Date.now()}`,
               email: cleaned,
               displayName: '',
-              photoURL: ''
+              photoURL: '',
+              authProvider: 'email-fallback',
+              googleVerified: false
             },
             modeRef.current
           );
@@ -3563,6 +3797,10 @@ function doPost(e) {
           setIsSubmitting(false);
         }
       };
+
+      const showFallbackForm =
+        (!isOAuthConfigured && mode === 'admin') ||
+        (allowUnverifiedFallback && mode !== 'admin');
 
       return (
         <div
@@ -3588,36 +3826,92 @@ function doPost(e) {
               </button>
             </div>
 
-            {oauthClientId && (
-              <div className="flex justify-center" ref={googleBtnRef}></div>
+            {!isOAuthConfigured && !hasLoadedSheetConfig ? (
+              <div className="py-6 text-center text-xs text-slate-600 font-semibold">
+                Loading Google Sign-In settings...
+              </div>
+            ) : isOAuthConfigured ? (
+              <div className="space-y-3">
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 font-semibold">
+                  ✓ Verified Google Account login is required. Click below to sign in securely with Google.
+                </div>
+
+                <div className="flex flex-col items-center justify-center min-h-[52px] py-1">
+                  {gisState === 'loading' && (
+                    <div className="text-xs text-slate-500 font-semibold">
+                      Loading official Google Sign-In button...
+                    </div>
+                  )}
+                  <div ref={googleBtnRef} className="flex justify-center" />
+                </div>
+
+                {isSubmitting && (
+                  <div className="text-center text-xs font-bold text-slate-700">
+                    Verifying your Google Account with CCISD Roster...
+                  </div>
+                )}
+
+                {gisError && (
+                  <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 font-semibold">
+                    {gisError}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-amber-50 border border-amber-300 p-4 space-y-2 text-xs text-amber-950">
+                <div className="font-black text-sm">
+                  Real Google Sign-In Needs a Google OAuth Client ID
+                </div>
+                {mode === 'admin' ? (
+                  <p className="leading-relaxed">
+                    Sign in below with your primary admin email, then open{' '}
+                    <strong>Admin Console → Google OAuth & Sheets</strong> to paste your free Google OAuth Client ID. Once saved, real Google Sign-In will be enforced for all attendees and admins automatically.
+                  </p>
+                ) : (
+                  <p className="leading-relaxed">
+                    To verify real Google accounts, the conference administrator needs to paste a Google OAuth Client ID in{' '}
+                    <strong>Admin Login (footer) → Google OAuth & Sheets</strong>.
+                  </p>
+                )}
+              </div>
             )}
 
-            <form onSubmit={handleEmailSubmit} className="space-y-3 text-xs">
-              <div>
-                <label className="font-bold text-slate-700 block mb-1">
-                  {oauthClientId ? 'Or enter your Google Account Email' : 'Google Account Email *'}
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@ccisd.org or educator@school.edu"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-950"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 disabled:opacity-60"
+            {showFallbackForm && (
+              <form
+                onSubmit={handleManualEmailSubmit}
+                className={`space-y-3 text-xs ${isOAuthConfigured ? 'pt-3 border-t border-slate-200' : ''}`}
               >
-                <GoogleLogoSVG className="w-4 h-4" />
-                {isSubmitting ? 'Checking account...' : 'Continue with Google'}
-              </button>
-            </form>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">
+                    {mode === 'admin'
+                      ? 'Initial Admin Setup Email (Primary Admin Only)'
+                      : 'Non-Google District Email (Optional Fallback)'}
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder={mode === 'admin' ? 'dsim@copperisd.org' : 'educator@school.edu'}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-950"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {isSubmitting
+                    ? 'Checking account...'
+                    : mode === 'admin'
+                    ? 'Open Admin Console to Configure Google OAuth'
+                    : 'Continue with District Email'}
+                </button>
+              </form>
+            )}
 
             <p className="text-[11px] text-slate-500 leading-relaxed border-t border-slate-200 pt-3">
-              Your schedule, room locations, and SCECH check-ins are securely tied to your Google Account email.
+              Your schedule, room locations, and SCECH check-ins are securely tied to your verified Google Account.
             </p>
           </div>
         </div>
@@ -4644,6 +4938,8 @@ function doPost(e) {
       setSheetsWebAppUrl,
       oauthClientId,
       setOauthClientId,
+      allowUnverifiedFallback,
+      onSaveAuthSettings,
       spreadsheetUrl,
       syncStatus,
       syncDiagnostic,
@@ -4677,6 +4973,16 @@ function doPost(e) {
       const [annForm, setAnnForm] = useState({ title: '', message: '', audience: 'All Attendees', urgent: false });
       const [urlDraft, setUrlDraft] = useState(sheetsWebAppUrl);
       const [clientIdDraft, setClientIdDraft] = useState(oauthClientId);
+      const [fallbackDraft, setFallbackDraft] = useState(Boolean(allowUnverifiedFallback));
+      const [savingAuth, setSavingAuth] = useState(false);
+
+      useEffect(() => {
+        setClientIdDraft(oauthClientId);
+      }, [oauthClientId]);
+
+      useEffect(() => {
+        setFallbackDraft(Boolean(allowUnverifiedFallback));
+      }, [allowUnverifiedFallback]);
 
       const filteredUsers = useMemo(() => {
         const q = rosterSearch.trim().toLowerCase();
@@ -5496,14 +5802,91 @@ function doPost(e) {
           )}
 
           {adminTab === 'sheets' && (
-            <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-6 space-y-4 text-xs">
+            <div className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-6 space-y-5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-lg font-black text-amber-300">Google OAuth & Live Sheets Sync</h3>
-                <span className={`px-3 py-1 rounded-full font-extrabold ${
-                  syncStatus === 'connected' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
-                }`}>
-                  {syncStatus === 'connected' ? `Connected • Auto-syncing every 30s (${lastSyncedAt})` : syncStatus.toUpperCase()}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`px-3 py-1 rounded-full font-extrabold ${
+                    cleanText(oauthClientId)
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                      : 'bg-amber-500/20 text-amber-200 border border-amber-400/30'
+                  }`}>
+                    {cleanText(oauthClientId)
+                      ? '✓ Real Google OAuth Active'
+                      : '⚠ Real Google OAuth Not Configured'}
+                  </span>
+                  <span className={`px-3 py-1 rounded-full font-extrabold ${
+                    syncStatus === 'connected' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                  }`}>
+                    {syncStatus === 'connected' ? `Sheet Connected (${lastSyncedAt})` : syncStatus.toUpperCase()}
+                  </span>
+                </div>
+              </div>
+
+              {/* 2-Minute Google OAuth Client ID Setup Helper */}
+              <div className="rounded-2xl bg-[#091229] border border-sky-200/25 p-4 space-y-2.5">
+                <div className="font-black text-sm text-teal-300">
+                  How to Enable Real Google Account Verification (Free • 2 Minutes)
+                </div>
+                <ol className="list-decimal list-inside space-y-1.5 text-slate-200 leading-relaxed">
+                  <li>
+                    Open{' '}
+                    <a
+                      href="https://console.cloud.google.com/apis/credentials"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-amber-300 underline font-bold"
+                    >
+                      Google Cloud Console → Credentials ↗
+                    </a>{' '}
+                    (create a project if prompted, then configure the <strong>OAuth consent screen</strong> as <strong>External</strong>).
+                  </li>
+                  <li>
+                    Click <strong>+ Create Credentials → OAuth client ID → Web application</strong>.
+                  </li>
+                  <li>
+                    Under <strong>Authorized JavaScript origins</strong>, click <strong>+ Add URI</strong> and paste your exact site origin:
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                      <code className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-amber-300/40 text-amber-200 font-mono">
+                        {typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+                          ? window.location.origin
+                          : 'https://YOUR-USERNAME.github.io'}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const origin =
+                            typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+                              ? window.location.origin
+                              : '';
+                          if (origin) {
+                            copyTextToClipboard(origin);
+                            showToast(`Copied "${origin}" — paste into Authorized JavaScript origins!`);
+                          }
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-300 text-slate-950 font-black"
+                      >
+                        Copy Origin
+                      </button>
+                    </div>
+                  </li>
+                  <li>
+                    Click <strong>Create</strong>, copy your new <strong>Client ID</strong> (ends in <code>.apps.googleusercontent.com</code>), paste it below, and click <strong>Save & Sync OAuth Settings to Sheet</strong>. Every device visiting your site will immediately require real Google Sign-In!
+                  </li>
+                </ol>
+              </div>
+
+              <div>
+                <label className="font-bold block mb-1 text-amber-200">
+                  Google OAuth Client ID (Required for Real Google Verification)
+                </label>
+                <input
+                  type="text"
+                  value={clientIdDraft}
+                  onChange={(e) => setClientIdDraft(e.target.value)}
+                  placeholder="1234567890-abcdefg.apps.googleusercontent.com"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-amber-300/40 text-white font-mono"
+                />
               </div>
 
               <div>
@@ -5516,45 +5899,54 @@ function doPost(e) {
                 />
               </div>
 
-              <div>
-                <label className="font-bold block mb-1">Google OAuth Client ID (Optional)</label>
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#091229] border border-sky-200/15 cursor-pointer">
                 <input
-                  type="text"
-                  value={clientIdDraft}
-                  onChange={(e) => setClientIdDraft(e.target.value)}
-                  placeholder="123456-abc.apps.googleusercontent.com"
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-sky-200/25 text-white font-mono"
+                  type="checkbox"
+                  checked={fallbackDraft}
+                  onChange={(e) => setFallbackDraft(e.target.checked)}
+                  className="mt-0.5"
                 />
-              </div>
+                <span>
+                  <strong className="text-white block">Allow unverified email-only fallback for attendees</strong>
+                  <span className="text-slate-400">
+                    Keep this unchecked so every attendee and admin must sign in and verify through their real Google Account.
+                  </span>
+                </span>
+              </label>
 
               <div className="flex flex-wrap gap-2.5 pt-2">
                 <button
-                  onClick={() => {
-                    const cleanUrl = urlDraft.trim();
-                    const cleanClient = clientIdDraft.trim();
-                    setSheetsWebAppUrl(cleanUrl);
-                    setOauthClientId(cleanClient);
-                    localStorage.setItem(STORAGE_KEY_WEBAPP, cleanUrl);
-                    localStorage.setItem(STORAGE_KEY_CLIENT_ID, cleanClient);
-                    onPullFromSheets();
+                  type="button"
+                  disabled={savingAuth}
+                  onClick={async () => {
+                    setSavingAuth(true);
+                    await onSaveAuthSettings({
+                      webAppUrl: urlDraft.trim(),
+                      clientId: clientIdDraft.trim(),
+                      allowFallback: fallbackDraft
+                    });
+                    setSavingAuth(false);
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-amber-300 text-slate-950 font-black"
+                  className="px-4 py-2.5 rounded-xl bg-amber-300 text-slate-950 font-black disabled:opacity-60"
                 >
-                  Save & Pull Latest From Sheet
+                  {savingAuth ? 'Saving & Syncing...' : 'Save & Sync OAuth Settings to Sheet'}
                 </button>
                 <button
+                  type="button"
                   onClick={onPullFromSheets}
                   className="px-4 py-2.5 rounded-xl bg-sky-400 text-slate-950 font-black"
                 >
                   Pull Latest From Sheet
                 </button>
                 <button
+                  type="button"
                   onClick={onTestLiveUpsert}
                   className="px-4 py-2.5 rounded-xl bg-emerald-400 text-slate-950 font-black"
                 >
                   Test Live upsertUser Sync
                 </button>
                 <button
+                  type="button"
                   onClick={copyScript}
                   className="px-4 py-2.5 rounded-xl bg-indigo-400 text-slate-950 font-black"
                 >
