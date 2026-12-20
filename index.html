@@ -169,22 +169,31 @@
     function extractTabRows(data, tabName) {
       if (!data || typeof data !== 'object') return null;
 
-      const targetLower = String(tabName || '').toLowerCase();
+      const normKey = (k) => String(k || '').toLowerCase().replace(/[\s_-]+/g, '');
+      const targetNorm = normKey(tabName);
+      const aliasMap = {
+        usersroster: ['usersroster', 'users', 'roster', 'attendees'],
+        sessionrsvps: ['sessionrsvps', 'rsvps', 'registrations', 'schedules'],
+        sessioncheckins: ['sessioncheckins', 'checkins', 'attendance'],
+        sessionsagenda: ['sessionsagenda', 'sessions', 'agenda'],
+        announcements: ['announcements', 'alerts'],
+        appstatejson: ['appstatejson', 'appstate', 'state']
+      };
+      const candidates = aliasMap[targetNorm] || [targetNorm];
+
       const findInObj = (obj) => {
-        if (!obj || typeof obj !== 'object') return undefined;
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
         if (obj[tabName] !== undefined) return obj[tabName];
-        const matchedKey = Object.keys(obj).find((k) => k.toLowerCase() === targetLower);
+        const matchedKey = Object.keys(obj).find((k) => candidates.includes(normKey(k)));
         return matchedKey ? obj[matchedKey] : undefined;
       };
 
-      const tabObj =
-        findInObj(data.tabs) ??
-        findInObj(data.sheets) ??
-        findInObj(data.data) ??
-        findInObj(data) ??
-        (targetLower === 'users_roster'
-          ? data.users ?? data.roster ?? data.usersRoster ?? data.data?.users
-          : undefined);
+      const containers = [data.tabs, data.sheets, data.data, data.result, data.payload, data];
+      let tabObj;
+      for (let i = 0; i < containers.length; i += 1) {
+        tabObj = findInObj(containers[i]);
+        if (tabObj !== undefined) break;
+      }
 
       if (!tabObj) return null;
       if (Array.isArray(tabObj)) return tabObj;
@@ -193,6 +202,176 @@
       if (Array.isArray(tabObj.data)) return tabObj.data;
       if (Array.isArray(tabObj.records)) return tabObj.records;
       return null;
+    }
+
+    /**
+     * Converts either an array row or an object row from Users_Roster into a standard array,
+     * and returns null for header rows.
+     */
+    function normalizeRosterRow(row) {
+      if (!row) return null;
+      const arr = Array.isArray(row)
+        ? row
+        : [
+            row.id ?? row.userId ?? row['User ID'] ?? '',
+            row.name ?? row.fullName ?? row['Full Name'] ?? row['Name'] ?? '',
+            row.email ?? row['Google Account Email'] ?? row['Email'] ?? '',
+            row.role ?? row['Role'] ?? 'attendee',
+            row.district ?? row['School District'] ?? row['District'] ?? 'Copper Country ISD',
+            row.status ?? row['Status'] ?? 'confirmed',
+            row.registeredAt ?? row['Registered At'] ?? '',
+            row.customResponses ?? row['Custom Responses JSON'] ?? ''
+          ];
+      const joinedHeaderCheck = arr.slice(0, 4).map((c) => cleanText(c).toLowerCase()).join('|');
+      if (joinedHeaderCheck.includes('google account email') || joinedHeaderCheck.includes('user id|full name')) {
+        return null;
+      }
+      return arr;
+    }
+
+    /**
+     * Parses a Session_RSVPs row across both current and legacy column orders (or object rows),
+     * resolving sessionId by exact ID match or session title match.
+     */
+    function parseRsvpRow(row, sessionsList = []) {
+      if (!row) return null;
+      const arr = Array.isArray(row)
+        ? row
+        : [
+            row.rsvpId ?? row.id ?? row['RSVP ID'] ?? '',
+            row.email ?? row['Email'] ?? row['Google Email'] ?? '',
+            row.userId ?? row['User ID'] ?? '',
+            row.name ?? row['Name'] ?? row['Attendee Name'] ?? '',
+            row.sessionId ?? row['Session ID'] ?? '',
+            row.sessionTitle ?? row['Session Title'] ?? '',
+            row.status ?? row['Status'] ?? 'confirmed',
+            row.updatedAt ?? row['Updated At'] ?? '',
+            row.sessionKey ?? row['Session Key'] ?? ''
+          ];
+
+      const headerCheck = arr.slice(0, 5).map((c) => cleanText(c).toLowerCase()).join('|');
+      if (headerCheck.includes('rsvp id') || headerCheck.includes('session title|status')) {
+        return null;
+      }
+
+      // 1. Extract email (prefer col B, fallback to composite key col A or any email cell)
+      let email = normalizeEmail(arr[1]);
+      if (!email || !email.includes('@')) {
+        const col0 = cleanText(arr[0]);
+        if (col0.includes('::') && col0.split('::')[0].includes('@')) {
+          email = normalizeEmail(col0.split('::')[0]);
+        }
+      }
+      if (!email || !email.includes('@')) {
+        for (let i = 0; i < arr.length; i += 1) {
+          const cand = normalizeEmail(arr[i]);
+          if (cand && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cand)) {
+            email = cand;
+            break;
+          }
+        }
+      }
+
+      // 2. Extract sessionId (match known session IDs first, then composite key, then session title)
+      const sessionIdSet = new Set(sessionsList.map((s) => String(s.id).trim()));
+      let sessionId = '';
+      const priorityCells = [arr[4], arr[8], cleanText(arr[0]).includes('::') ? cleanText(arr[0]).split('::')[1] : '', ...arr];
+      for (let i = 0; i < priorityCells.length; i += 1) {
+        const c = cleanText(priorityCells[i]);
+        if (c && sessionIdSet.has(c)) {
+          sessionId = c;
+          break;
+        }
+      }
+      if (!sessionId) {
+        for (let i = 0; i < arr.length; i += 1) {
+          const c = cleanText(arr[i]).toLowerCase();
+          if (!c) continue;
+          const byTitle = sessionsList.find((s) => cleanText(s.title).toLowerCase() === c);
+          if (byTitle) {
+            sessionId = byTitle.id;
+            break;
+          }
+        }
+      }
+      if (!sessionId) {
+        const fallbackId = cleanText(arr[8]) || cleanText(arr[4]);
+        if (fallbackId && !fallbackId.includes('@')) sessionId = fallbackId;
+      }
+
+      // 3. Extract userId and status
+      const rawUserId = cleanText(arr[2]);
+      const userId = rawUserId && !rawUserId.includes('@') ? rawUserId : '';
+      const rawStatus = cleanText(arr[6]).toLowerCase();
+      const status = rawStatus === 'waitlisted' ? 'waitlisted' : 'confirmed';
+
+      if ((!email && !userId) || !sessionId) return null;
+      return { email, userId, sessionId, status };
+    }
+
+    /**
+     * Parses a Session_CheckIns row across array or object formats.
+     */
+    function parseCheckInRow(row, sessionsList = []) {
+      if (!row) return null;
+      const arr = Array.isArray(row)
+        ? row
+        : [
+            row.id ?? row['Check-In ID'] ?? '',
+            row.timestamp ?? row['Timestamp'] ?? '',
+            row.userId ?? row['User ID'] ?? '',
+            row.email ?? row['Email'] ?? '',
+            row.name ?? row['Name'] ?? '',
+            row.district ?? row['District'] ?? '',
+            row.sessionId ?? row['Session ID'] ?? '',
+            row.sessionTitle ?? row['Session Title'] ?? '',
+            row.method ?? row['Method'] ?? 'Typed Session Code'
+          ];
+
+      const headerCheck = arr.slice(0, 4).map((c) => cleanText(c).toLowerCase()).join('|');
+      if (headerCheck.includes('check-in id') || headerCheck.includes('timestamp|user id')) {
+        return null;
+      }
+
+      let email = normalizeEmail(arr[3]);
+      if (!email || !email.includes('@')) {
+        for (let i = 0; i < arr.length; i += 1) {
+          const cand = normalizeEmail(arr[i]);
+          if (cand && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cand)) {
+            email = cand;
+            break;
+          }
+        }
+      }
+
+      const sessionIdSet = new Set(sessionsList.map((s) => String(s.id).trim()));
+      let sessionId = cleanText(arr[6]);
+      if (!sessionIdSet.has(sessionId)) {
+        const foundId = arr.map((c) => cleanText(c)).find((c) => sessionIdSet.has(c));
+        if (foundId) {
+          sessionId = foundId;
+        } else {
+          const byTitle = sessionsList.find(
+            (s) => cleanText(s.title).toLowerCase() === cleanText(arr[7]).toLowerCase()
+          );
+          if (byTitle) sessionId = byTitle.id;
+        }
+      }
+
+      const userId = cleanText(arr[2]);
+      if ((!email && !userId) || !sessionId) return null;
+
+      return {
+        id: cleanText(arr[0]) || `chk-${email || userId}-${sessionId}`,
+        timestamp: cleanText(arr[1]) || new Date().toISOString(),
+        userId,
+        email,
+        name: cleanText(arr[4]),
+        district: cleanText(arr[5]),
+        sessionId,
+        sessionTitle: cleanText(arr[7]),
+        method: cleanText(arr[8]) || 'Typed Session Code'
+      };
     }
 
     function copyTextToClipboard(text) {
@@ -741,6 +920,17 @@ function normEmail_(v) {
   return String(v || "").replace(/[\\u00A0\\u200B-\\u200D\\uFEFF]/g, "").trim().toLowerCase();
 }
 
+function findRowEmail_(row) {
+  if (!row || !row.length) return "";
+  var c = normEmail_(row[2]);
+  if (c && c.indexOf("@") > 0) return c;
+  for (var i = 0; i < row.length; i++) {
+    var cand = normEmail_(row[i]);
+    if (cand && /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(cand)) return cand;
+  }
+  return "";
+}
+
 function doGet(e) {
   var ss = getOrCreateSpreadsheet_();
   var tabs = {};
@@ -752,8 +942,10 @@ function doGet(e) {
   });
   return ContentService.createTextOutput(JSON.stringify({
     ok: true,
+    version: "v4-twoway",
     spreadsheetId: ss.getId(),
     spreadsheetUrl: ss.getUrl(),
+    supportsPull: true,
     supportsUpsertUser: true,
     supportsDeleteUser: true,
     tabs: tabs
@@ -766,6 +958,9 @@ function doPost(e) {
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || "{}");
     var action = body.action || "syncAllTabs";
+    if (action === "pull" || action === "getAll") {
+      return doGet(e);
+    }
     var ss = getOrCreateSpreadsheet_();
 
     if (action === "upsertUser") {
@@ -774,12 +969,12 @@ function doPost(e) {
       if (!email) throw new Error("Missing email for upsertUser");
       var sh = ss.getSheetByName("Users_Roster");
       var lastRow = sh.getLastRow();
-      var rows = lastRow >= 2 ? sh.getRange(2, 1, lastRow - 1, 8).getValues() : [];
+      var rows = lastRow >= 2 ? sh.getRange(2, 1, lastRow - 1, Math.max(8, sh.getLastColumn())).getValues() : [];
       var rowVals = [
         u.id || ("usr-" + Date.now()),
         u.name || email.split("@")[0],
         email,
-        (String(u.role || "attendee").toLowerCase() === "admin") ? "admin" : "attendee",
+        (String(u.role || "attendee").toLowerCase().indexOf("admin") >= 0) ? "admin" : "attendee",
         u.district || "Copper Country ISD",
         u.status || "confirmed",
         u.registeredAt || new Date().toISOString(),
@@ -787,7 +982,7 @@ function doPost(e) {
       ];
       var foundIdx = -1;
       for (var i = 0; i < rows.length; i++) {
-        if (normEmail_(rows[i][2]) === email) { foundIdx = i + 2; break; }
+        if (findRowEmail_(rows[i]) === email) { foundIdx = i + 2; break; }
       }
       if (foundIdx >= 2) sh.getRange(foundIdx, 1, 1, 8).setValues([rowVals]);
       else sh.appendRow(rowVals);
@@ -800,22 +995,22 @@ function doPost(e) {
       var targetId = String(body.userId || "").trim();
       var uSheet = ss.getSheetByName("Users_Roster");
       for (var r = uSheet.getLastRow(); r >= 2; r--) {
-        var vals = uSheet.getRange(r, 1, 1, 3).getValues()[0];
-        if ((targetEmail && normEmail_(vals[2]) === targetEmail) || (targetId && String(vals[0]).trim() === targetId)) {
+        var vals = uSheet.getRange(r, 1, 1, Math.max(3, uSheet.getLastColumn())).getValues()[0];
+        if ((targetEmail && findRowEmail_(vals) === targetEmail) || (targetId && String(vals[0]).trim() === targetId)) {
           uSheet.deleteRow(r);
         }
       }
       var rSheet = ss.getSheetByName("Session_RSVPs");
       for (var rr = rSheet.getLastRow(); rr >= 2; rr--) {
-        var rv = rSheet.getRange(rr, 2, 1, 2).getValues()[0];
-        if ((targetEmail && normEmail_(rv[0]) === targetEmail) || (targetId && String(rv[1]).trim() === targetId)) {
+        var rv = rSheet.getRange(rr, 1, 1, Math.max(3, rSheet.getLastColumn())).getValues()[0];
+        if ((targetEmail && findRowEmail_(rv) === targetEmail) || (targetId && String(rv[2]).trim() === targetId)) {
           rSheet.deleteRow(rr);
         }
       }
       var cSheet = ss.getSheetByName("Session_CheckIns");
       for (var cr = cSheet.getLastRow(); cr >= 2; cr--) {
-        var cv = cSheet.getRange(cr, 3, 1, 2).getValues()[0];
-        if ((targetEmail && normEmail_(cv[1]) === targetEmail) || (targetId && String(cv[0]).trim() === targetId)) {
+        var cv = cSheet.getRange(cr, 1, 1, Math.max(4, cSheet.getLastColumn())).getValues()[0];
+        if ((targetEmail && findRowEmail_(cv) === targetEmail) || (targetId && String(cv[2]).trim() === targetId)) {
           cSheet.deleteRow(cr);
         }
       }
@@ -829,9 +1024,12 @@ function doPost(e) {
       var rSesId = String(rsvp.sessionId || "").trim();
       var rsh = ss.getSheetByName("Session_RSVPs");
       var lastR = rsh.getLastRow();
+      var lastC = Math.max(9, rsh.getLastColumn());
       for (var ri = lastR; ri >= 2; ri--) {
-        var rrow = rsh.getRange(ri, 2, 1, 4).getValues()[0];
-        if (normEmail_(rrow[0]) === rEmail && String(rrow[3]).trim() === rSesId) {
+        var rrow = rsh.getRange(ri, 1, 1, lastC).getValues()[0];
+        var rowMatchesEmail = findRowEmail_(rrow) === rEmail;
+        var rowMatchesSes = String(rrow[4] || "").trim() === rSesId || String(rrow[8] || "").trim() === rSesId || String(rrow[0] || "").trim() === (rEmail + "::" + rSesId);
+        if (rowMatchesEmail && rowMatchesSes) {
           rsh.deleteRow(ri);
         }
       }
@@ -874,8 +1072,8 @@ function doPost(e) {
     var tabs = body.tabs || {};
     var tabNames = Object.keys(tabs);
     var mergeTabMap = {
-      Users_Roster: function(r) { return normEmail_(r[2] || r[0]); },
-      Session_RSVPs: function(r) { return normEmail_(r[1] || r[7]) + "::" + String(r[8] || r[4] || "").trim().toLowerCase(); },
+      Users_Roster: function(r) { return findRowEmail_(r) || normEmail_(r[0]); },
+      Session_RSVPs: function(r) { return (findRowEmail_(r) || normEmail_(r[1] || r[7])) + "::" + String(r[8] || r[4] || "").trim().toLowerCase(); },
       Session_CheckIns: function(r) { return String(r[0] || "").trim().toLowerCase() || (normEmail_(r[3]) + "::" + String(r[6] || "").trim().toLowerCase()); }
     };
     for (var t = 0; t < tabNames.length; t++) {
@@ -890,7 +1088,7 @@ function doPost(e) {
           sheet.setFrozenRows(1);
         }
         var keyFn = mergeTabMap[name];
-        var existingRows = sheet.getLastRow() >= 2 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues() : [];
+        var existingRows = sheet.getLastRow() >= 2 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(headers.length, sheet.getLastColumn())).getValues() : [];
         var rowIndexByKey = {};
         for (var er = 0; er < existingRows.length; er++) {
           var ek = keyFn(existingRows[er]);
@@ -900,7 +1098,7 @@ function doPost(e) {
           var incomingRow = tRows[nr];
           var nk = keyFn(incomingRow);
           if (nk && rowIndexByKey[nk]) {
-            sheet.getRange(rowIndexByKey[nk], 1, 1, headers.length).setValues([incomingRow]);
+            sheet.getRange(rowIndexByKey[nk], 1, 1, incomingRow.length).setValues([incomingRow]);
           } else {
             sheet.appendRow(incomingRow);
           }
@@ -964,8 +1162,9 @@ function doPost(e) {
       }
 
       if (Array.isArray(sheetRows)) {
-        sheetRows.forEach((row) => {
-          if (!Array.isArray(row) || row.length === 0) return;
+        sheetRows.forEach((rawRow) => {
+          const row = normalizeRosterRow(rawRow);
+          if (!row || row.length === 0) return;
           const email = findEmailInRosterRow(row);
           if (!email) return;
           const prev =
@@ -1005,44 +1204,54 @@ function doPost(e) {
       }
     }
 
+    /**
+     * Pulls full spreadsheet JSON via GET ?action=pull, with automatic fallback to
+     * POST { action: 'pull' } if GET does not include tab rows.
+     */
+    async function fetchSheetSnapshot(webAppUrl) {
+      const url = `${webAppUrl}${webAppUrl.includes('?') ? '&' : '?'}action=pull&_t=${Date.now()}`;
+      const res = await fetch(url, { method: 'GET', redirect: 'follow' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} from Google Sheets Web App`);
+      }
+      let data = await res.json();
+      if (data && data.ok === false) {
+        throw new Error(data.error || 'Apps Script returned ok:false');
+      }
+
+      const hasAnyTab =
+        Array.isArray(extractTabRows(data, 'Users_Roster')) ||
+        Array.isArray(extractTabRows(data, 'Session_RSVPs'));
+
+      if (!hasAnyTab) {
+        const postRes = await sendAtomicSheetTransaction(webAppUrl, { action: 'pull' });
+        if (
+          postRes &&
+          postRes.ok !== false &&
+          (Array.isArray(extractTabRows(postRes, 'Users_Roster')) ||
+            Array.isArray(extractTabRows(postRes, 'Session_RSVPs')))
+        ) {
+          data = postRes;
+        }
+      }
+
+      return data;
+    }
+
     async function fetchLiveUserFromSheets(webAppUrl, rawEmail, showToast) {
       const targetEmail = normalizeEmail(rawEmail);
       if (!targetEmail || !webAppUrl) return { status: 'not_found', user: null };
 
       try {
-        const url = `${webAppUrl}${webAppUrl.includes('?') ? '&' : '?'}action=pull&_t=${Date.now()}`;
-        const res = await fetch(url, { method: 'GET', redirect: 'follow' });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} from Google Sheets Web App`);
-        }
-        const data = await res.json();
-        if (data && data.ok === false) {
-          throw new Error(data.error || 'Apps Script returned ok:false');
-        }
+        const data = await fetchSheetSnapshot(webAppUrl);
         const extracted = extractTabRows(data, 'Users_Roster');
 
-        // If the Apps Script responded cleanly (HTTP 200 & JSON) without a Users_Roster tab yet,
-        // treat as empty rather than blocking new guests from registering.
         if (!Array.isArray(extracted)) {
-          console.warn('Users_Roster missing from Apps Script response; proceeding with empty list.', data);
+          console.warn('Users_Roster missing from Apps Script pull response; proceeding with empty list.', data);
           return { status: 'not_found', user: null, allRows: [] };
         }
 
-        const rows = extracted.map((row) =>
-          Array.isArray(row)
-            ? row
-            : [
-                row.id || row['User ID'] || '',
-                row.name || row['Full Name'] || '',
-                row.email || row['Google Account Email'] || '',
-                row.role || row['Role'] || 'attendee',
-                row.district || row['School District'] || 'Copper Country ISD',
-                row.status || row['Status'] || 'confirmed',
-                row.registeredAt || row['Registered At'] || '',
-                row.customResponses || row['Custom Responses JSON'] || ''
-              ]
-        );
-
+        const rows = extracted.map(normalizeRosterRow).filter(Boolean);
         const matchedRow = rows.find((row) => findEmailInRosterRow(row) === targetEmail);
         if (!matchedRow) return { status: 'not_found', user: null, allRows: rows };
 
@@ -1593,7 +1802,8 @@ function doPost(e) {
         () => localStorage.getItem(STORAGE_KEY_CLIENT_ID) || DEFAULT_GOOGLE_OAUTH_CLIENT_ID
       );
       const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
-      const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'error'
+      const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'connected' | 'outdated_script' | 'error'
+      const [syncDiagnostic, setSyncDiagnostic] = useState('');
       const [lastSyncedAt, setLastSyncedAt] = useState('');
 
       const [branding, setBranding] = useState(DEFAULT_BRANDING);
@@ -1630,10 +1840,14 @@ function doPost(e) {
       const [toast, setToast] = useState(null);
 
       const usersRef = useRef(users);
+      const sessionsRef = useRef(sessions);
       const isSavingAppStateRef = useRef(false);
       useEffect(() => {
         usersRef.current = users;
       }, [users]);
+      useEffect(() => {
+        sessionsRef.current = sessions;
+      }, [sessions]);
 
       // Load local cache on startup
       useEffect(() => {
@@ -1688,23 +1902,34 @@ function doPost(e) {
           if (!sheetsWebAppUrl) return false;
           if (!silent) setSyncStatus('syncing');
           try {
-            const url = `${sheetsWebAppUrl}${sheetsWebAppUrl.includes('?') ? '&' : '?'}action=pull&_t=${Date.now()}`;
-            const res = await fetch(url, { method: 'GET', redirect: 'follow' });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json();
-            if (data && data.ok === false) throw new Error(data.error || 'Apps Script returned error');
-
+            const data = await fetchSheetSnapshot(sheetsWebAppUrl);
             if (data.spreadsheetUrl) setSpreadsheetUrl(data.spreadsheetUrl);
 
             const sheetUsers = extractTabRows(data, 'Users_Roster');
-            if (Array.isArray(sheetUsers)) {
-              setUsers((prev) => mergeGoogleSheetTabRows(prev, sheetUsers, sheetUsers.length > 0));
+            const sheetSessions = extractTabRows(data, 'Sessions_Agenda');
+            const sheetRsvps = extractTabRows(data, 'Session_RSVPs');
+            const sheetCheckins = extractTabRows(data, 'Session_CheckIns');
+            const sheetAnns = extractTabRows(data, 'Announcements');
+
+            // Detect older Apps Script deployments whose doGet() only returns a status ping without tab rows
+            if (!Array.isArray(sheetUsers) && !Array.isArray(sheetRsvps)) {
+              const returnedKeys = data && typeof data === 'object' ? Object.keys(data).join(', ') : 'none';
+              const diag = `Your Google Apps Script Web App responded, but did not return Users_Roster or Session_RSVPs rows (keys returned: ${returnedKeys}). Copy the updated Two-Way Apps Script below, paste it into script.google.com, and click Deploy → Manage deployments → Edit (pencil) → Version: New version → Deploy.`;
+              setSyncStatus('outdated_script');
+              setSyncDiagnostic(diag);
+              if (!silent) {
+                showToast(
+                  'Apps Script needs a New Version deployment so the website can pull rows from your sheet. See the yellow guide in Admin → Google OAuth & Sheets.',
+                  'warning'
+                );
+              }
+              return false;
             }
 
-            const sheetSessions = extractTabRows(data, 'Sessions_Agenda');
+            let resolvedSessions = sessionsRef.current;
             if (Array.isArray(sheetSessions) && sheetSessions.length > 0) {
               const parsedSessions = sheetSessions
-                .filter((r) => Array.isArray(r) && cleanText(r[1]))
+                .filter((r) => Array.isArray(r) && cleanText(r[1]) && cleanText(r[1]).toLowerCase() !== 'title')
                 .map((r, idx) => ({
                   id: cleanText(r[0]) || `ses-${idx + 1}`,
                   title: cleanText(r[1]),
@@ -1716,47 +1941,42 @@ function doPost(e) {
                   code: cleanText(r[7]).toUpperCase() || `CODE${idx + 1}`,
                   description: cleanText(r[8])
                 }));
-              if (parsedSessions.length > 0) setSessions(parsedSessions);
+              if (parsedSessions.length > 0) {
+                resolvedSessions = parsedSessions;
+                setSessions(parsedSessions);
+              }
             }
 
-            const sheetRsvps = extractTabRows(data, 'Session_RSVPs');
+            if (Array.isArray(sheetUsers)) {
+              setUsers((prev) => mergeGoogleSheetTabRows(prev, sheetUsers, sheetUsers.length > 0));
+            }
+
             if (Array.isArray(sheetRsvps)) {
-              setRsvps(
-                sheetRsvps
-                  .filter((r) => r && (r[1] || r[2]) && (r[4] || r[8]))
-                  .map((r) => ({
-                    email: normalizeEmail(r[1]),
-                    userId: String(r[2] || '').trim(),
-                    sessionId: String(r[4] || r[8] || '').trim(),
-                    status: String(r[6] || 'confirmed').trim().toLowerCase()
-                  }))
-              );
+              const dedupedRsvps = new Map();
+              sheetRsvps.forEach((rawRow) => {
+                const parsed = parseRsvpRow(rawRow, resolvedSessions);
+                if (!parsed) return;
+                const key = `${parsed.email || parsed.userId}::${parsed.sessionId}`;
+                dedupedRsvps.set(key, parsed);
+              });
+              setRsvps(Array.from(dedupedRsvps.values()));
             }
 
-            const sheetCheckins = extractTabRows(data, 'Session_CheckIns');
             if (Array.isArray(sheetCheckins)) {
-              setCheckins(
-                sheetCheckins
-                  .filter((r) => r && (r[3] || r[2]) && r[6])
-                  .map((r) => ({
-                    id: String(r[0] || `chk-${Math.random()}`).trim(),
-                    timestamp: String(r[1] || new Date().toISOString()),
-                    userId: String(r[2] || '').trim(),
-                    email: normalizeEmail(r[3]),
-                    name: cleanText(r[4]),
-                    district: cleanText(r[5]),
-                    sessionId: String(r[6] || '').trim(),
-                    sessionTitle: cleanText(r[7]),
-                    method: String(r[8] || 'Typed Session Code')
-                  }))
-              );
+              const dedupedCheckins = new Map();
+              sheetCheckins.forEach((rawRow) => {
+                const parsed = parseCheckInRow(rawRow, resolvedSessions);
+                if (!parsed) return;
+                const key = `${parsed.email || parsed.userId}::${parsed.sessionId}`;
+                dedupedCheckins.set(key, parsed);
+              });
+              setCheckins(Array.from(dedupedCheckins.values()));
             }
 
-            const sheetAnns = extractTabRows(data, 'Announcements');
             if (Array.isArray(sheetAnns) && sheetAnns.length > 0) {
               setAnnouncements(
                 sheetAnns
-                  .filter((r) => Array.isArray(r) && cleanText(r[1]))
+                  .filter((r) => Array.isArray(r) && cleanText(r[1]) && cleanText(r[1]).toLowerCase() !== 'title')
                   .map((r) => ({
                     id: String(r[0] || `ann-${Math.random()}`),
                     title: String(r[1] || ''),
@@ -1780,17 +2000,26 @@ function doPost(e) {
             }
 
             setSyncStatus('connected');
+            setSyncDiagnostic('');
             setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-            if (!silent) showToast('Synced latest rows from your Master Google Sheet!');
+            if (!silent) showToast('Synced latest registrations & session RSVPs from your Master Google Sheet!');
             return true;
           } catch (err) {
             setSyncStatus('error');
+            setSyncDiagnostic(err?.message || 'Failed to fetch from Google Apps Script');
             if (!silent) showToast(`Sync failed: ${err?.message || 'Failed to fetch'}`, 'error');
             return false;
           }
         },
         [sheetsWebAppUrl, showToast]
       );
+
+      // Immediately refresh from Google Sheets whenever opening the Admin Console
+      useEffect(() => {
+        if (activePortal === 'admin') {
+          pullFromGoogleSheets(true);
+        }
+      }, [activePortal, pullFromGoogleSheets]);
 
       // Initial pull + automatic 30-second background polling + pull on tab focus
       useEffect(() => {
@@ -2095,15 +2324,20 @@ function doPost(e) {
           setRsvps((prev) =>
             prev.filter((r) => !((normalizeEmail(r.email) === email || r.userId === currentAttendee.id) && r.sessionId === sessionId))
           );
-          await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
             action: 'toggleRsvp',
             rsvp: { email, userId: currentAttendee.id, sessionId, remove: true }
           });
-          showToast(`Removed "${ses.title}" from your schedule.`, 'info');
+          showToast(
+            res.ok
+              ? `Removed "${ses.title}" from your schedule.`
+              : `Removed locally, but Google Sheets sync failed (${res.error}).`,
+            res.ok ? 'info' : 'warning'
+          );
         } else {
           const entry = { email, userId: currentAttendee.id, sessionId, status: 'confirmed' };
           setRsvps((prev) => [...prev, entry]);
-          await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
             action: 'toggleRsvp',
             rsvp: {
               email,
@@ -2115,7 +2349,12 @@ function doPost(e) {
               remove: false
             }
           });
-          showToast(`Added "${ses.title}" to your personal schedule!`);
+          showToast(
+            res.ok
+              ? `Added "${ses.title}" to your personal schedule!`
+              : `Added locally, but Google Sheets sync failed (${res.error}).`,
+            res.ok ? 'success' : 'warning'
+          );
         }
       };
 
@@ -3019,6 +3258,7 @@ function doPost(e) {
                   setOauthClientId={setOauthClientId}
                   spreadsheetUrl={spreadsheetUrl}
                   syncStatus={syncStatus}
+                  syncDiagnostic={syncDiagnostic}
                   lastSyncedAt={lastSyncedAt}
                   onPullFromSheets={() => pullFromGoogleSheets(false)}
                   onTestLiveUpsert={handleTestLiveUpsert}
@@ -4406,6 +4646,7 @@ function doPost(e) {
       setOauthClientId,
       spreadsheetUrl,
       syncStatus,
+      syncDiagnostic,
       lastSyncedAt,
       onPullFromSheets,
       onTestLiveUpsert,
@@ -4515,7 +4756,14 @@ function doPost(e) {
                 Signed in as {currentAdmin.name} ({currentAdmin.email})
               </p>
             </div>
-            <div className="flex flex-wrap gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={onPullFromSheets}
+                className="px-3.5 py-2 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-black"
+              >
+                ↻ Refresh From Sheet
+              </button>
               {[
                 ['overview', 'Overview'],
                 ['users', `Users & Roster (${users.length})`],
@@ -4537,6 +4785,35 @@ function doPost(e) {
               ))}
             </div>
           </div>
+
+          {(syncStatus === 'outdated_script' || syncStatus === 'error') && (
+            <div className="rounded-2xl bg-amber-950/90 border-2 border-amber-300/70 p-4 sm:p-5 text-xs space-y-3 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-black text-amber-300 text-sm">
+                  {syncStatus === 'outdated_script'
+                    ? 'Action Required: Redeploy Apps Script as a New Version to Pull Sheet Rows'
+                    : 'Google Sheets Sync Warning'}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={copyScript}
+                    className="px-3.5 py-1.5 rounded-xl bg-amber-300 text-slate-950 font-black"
+                  >
+                    Copy Updated Apps Script
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onPullFromSheets}
+                    className="px-3.5 py-1.5 rounded-xl bg-slate-900 border border-amber-300/50 text-amber-200 font-bold"
+                  >
+                    Retry Pull
+                  </button>
+                </div>
+              </div>
+              <p className="text-amber-100 leading-relaxed">{syncDiagnostic}</p>
+            </div>
+          )}
 
           {adminTab === 'overview' && (
             <div className="space-y-6">
@@ -4669,19 +4946,67 @@ function doPost(e) {
                       <th className="p-3.5">Email</th>
                       <th className="p-3.5">Role</th>
                       <th className="p-3.5">District</th>
+                      <th className="p-3.5">Registered Sessions</th>
                       <th className="p-3.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-sky-200/10">
                     {filteredUsers.map((u) => {
                       const seeded = isSeededAdminEmail(u.email);
-                      const isSelf = normalizeEmail(u.email) === normalizeEmail(currentAdmin.email);
+                      const uEmail = normalizeEmail(u.email);
+                      const isSelf = uEmail === normalizeEmail(currentAdmin.email);
+                      const userRsvps = rsvps.filter(
+                        (r) =>
+                          (uEmail && normalizeEmail(r.email) === uEmail) ||
+                          (u.id && r.userId === u.id)
+                      );
+                      const userCheckins = checkins.filter(
+                        (c) =>
+                          (uEmail && normalizeEmail(c.email) === uEmail) ||
+                          (u.id && c.userId === u.id)
+                      );
+                      const userSessions = userRsvps
+                        .map((r) => sessions.find((s) => s.id === r.sessionId))
+                        .filter(Boolean);
+
                       return (
                         <tr key={u.email}>
                           <td className="p-3.5 font-bold">{u.name}</td>
                           <td className="p-3.5">{u.email}</td>
                           <td className="p-3.5 uppercase font-extrabold text-amber-300">{u.role}</td>
                           <td className="p-3.5">{u.district}</td>
+                          <td className="p-3.5">
+                            {userRsvps.length === 0 ? (
+                              <span className="text-slate-400">None yet</span>
+                            ) : (
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-extrabold text-emerald-300">
+                                  {userRsvps.length} Session{userRsvps.length === 1 ? '' : 's'}
+                                  {userCheckins.length > 0 ? ` • ${userCheckins.length} Checked In` : ''}
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                  {userSessions.length > 0
+                                    ? userSessions.map((ses) => (
+                                        <span
+                                          key={ses.id}
+                                          className="px-2 py-0.5 rounded bg-slate-950 border border-sky-200/20 text-[11px] text-slate-200"
+                                          title={`${ses.timeSlot} • ${ses.room}`}
+                                        >
+                                          {ses.title.length > 34 ? `${ses.title.slice(0, 34)}…` : ses.title}
+                                        </span>
+                                      ))
+                                    : userRsvps.map((r) => (
+                                        <span
+                                          key={r.sessionId}
+                                          className="px-2 py-0.5 rounded bg-slate-950 border border-sky-200/20 text-[11px] text-slate-300 font-mono"
+                                        >
+                                          {r.sessionId}
+                                        </span>
+                                      ))}
+                                </div>
+                              </div>
+                            )}
+                          </td>
                           <td className="p-3.5 text-right space-x-2">
                             {!seeded && (
                               <button
@@ -4780,33 +5105,73 @@ function doPost(e) {
               </form>
 
               <div className="space-y-2.5">
-                {sessions.map((s) => (
-                  <div key={s.id} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="text-amber-300 font-bold">
-                        {s.timeSlot} • {s.room} • Code: <span className="font-mono">{s.code}</span>
+                {sessions.map((s) => {
+                  const sesRsvps = rsvps.filter((r) => r.sessionId === s.id);
+                  const sesCheckins = checkins.filter((c) => c.sessionId === s.id);
+                  return (
+                    <div key={s.id} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-amber-300 font-bold">
+                            {s.timeSlot} • {s.room} • Code: <span className="font-mono">{s.code}</span>
+                          </div>
+                          <div className="font-extrabold text-sm">{s.title}</div>
+                          <div className="text-slate-300">
+                            {s.speaker} ({s.track}) •{' '}
+                            <strong className="text-emerald-300">
+                              Registered: {sesRsvps.length}/{s.capacity}
+                            </strong>{' '}
+                            • Checked In: <strong className="text-sky-300">{sesCheckins.length}</strong>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenRoomCodeSheet(s)}
+                            className="px-3 py-1.5 rounded-xl bg-amber-300 text-slate-950 font-extrabold"
+                          >
+                            Code Sign
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSaveSessionsToSheet(sessions.filter((item) => item.id !== s.id))}
+                            className="px-3 py-1.5 rounded-xl bg-rose-500/20 text-rose-200 font-bold"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
-                      <div className="font-extrabold text-sm">{s.title}</div>
-                      <div className="text-slate-300">{s.speaker} ({s.track})</div>
+
+                      {sesRsvps.length > 0 && (
+                        <div className="pt-2.5 border-t border-sky-200/15 space-y-1.5">
+                          <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                            Registered Attendees ({sesRsvps.length})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {sesRsvps.map((r) => {
+                              const matchedUser = users.find(
+                                (u) =>
+                                  (r.email && normalizeEmail(u.email) === normalizeEmail(r.email)) ||
+                                  (r.userId && u.id === r.userId)
+                              );
+                              const label = matchedUser?.name
+                                ? `${matchedUser.name} (${matchedUser.email})`
+                                : r.email || r.userId;
+                              return (
+                                <span
+                                  key={`${r.email || r.userId}-${s.id}`}
+                                  className="px-2.5 py-1 rounded-lg bg-[#091229] border border-sky-200/20 text-[11px] text-slate-200 font-semibold"
+                                >
+                                  {label}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onOpenRoomCodeSheet(s)}
-                        className="px-3 py-1.5 rounded-xl bg-amber-300 text-slate-950 font-extrabold"
-                      >
-                        Code Sign
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSaveSessionsToSheet(sessions.filter((item) => item.id !== s.id))}
-                        className="px-3 py-1.5 rounded-xl bg-rose-500/20 text-rose-200 font-bold"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
