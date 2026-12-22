@@ -2654,6 +2654,161 @@ function doPost(e) {
         );
       };
 
+      const handleAdminAssignAttendeeToSession = async (
+        targetUser,
+        sessionId,
+        { replaceConflicting = false } = {}
+      ) => {
+        if (!targetUser || !sessionId) {
+          showToast('Please select both an attendee and a session.', 'warning');
+          return false;
+        }
+        const ses = sessions.find((s) => s.id === sessionId);
+        if (!ses) {
+          showToast('Selected session could not be found.', 'error');
+          return false;
+        }
+        const cleanEmail = normalizeEmail(targetUser.email);
+        const userId = targetUser.id || '';
+
+        const alreadyRegistered = rsvps.some(
+          (r) =>
+            ((cleanEmail && normalizeEmail(r.email) === cleanEmail) ||
+              (userId && r.userId === userId)) &&
+            r.sessionId === ses.id
+        );
+        if (alreadyRegistered) {
+          showToast(`${targetUser.name || cleanEmail} is already registered for "${ses.title}".`, 'info');
+          return false;
+        }
+
+        // Check for overlapping sessions in the attendee's schedule
+        const userSessionIds = new Set(
+          rsvps
+            .filter(
+              (r) =>
+                (cleanEmail && normalizeEmail(r.email) === cleanEmail) ||
+                (userId && r.userId === userId)
+            )
+            .map((r) => r.sessionId)
+        );
+        const conflictingSessions = sessions.filter(
+          (other) =>
+            other.id !== ses.id &&
+            userSessionIds.has(other.id) &&
+            doTimeSlotsOverlap(other.timeSlot, ses.timeSlot)
+        );
+
+        if (conflictingSessions.length > 0 && !replaceConflicting) {
+          const conflictNames = conflictingSessions.map((c) => `"${c.title}" (${c.timeSlot})`).join(', ');
+          showToast(
+            `Time conflict: ${targetUser.name || cleanEmail} is already registered for ${conflictNames}. Remove that session first or check "Replace overlapping session".`,
+            'error'
+          );
+          return false;
+        }
+
+        // If replacing overlapping session(s), remove them from Sheet & local state first
+        if (conflictingSessions.length > 0 && replaceConflicting) {
+          for (let i = 0; i < conflictingSessions.length; i += 1) {
+            const oldSes = conflictingSessions[i];
+            await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+              action: 'toggleRsvp',
+              rsvp: { email: cleanEmail, userId, sessionId: oldSes.id, remove: true }
+            });
+          }
+        }
+
+        const conflictIdSet = new Set(conflictingSessions.map((c) => c.id));
+        const newEntry = {
+          email: cleanEmail,
+          userId,
+          sessionId: ses.id,
+          status: 'confirmed'
+        };
+
+        setRsvps((prev) => {
+          const cleaned = prev.filter((r) => {
+            const isSameUser =
+              (cleanEmail && normalizeEmail(r.email) === cleanEmail) ||
+              (userId && r.userId === userId);
+            if (!isSameUser) return true;
+            return r.sessionId !== ses.id && !conflictIdSet.has(r.sessionId);
+          });
+          return [...cleaned, newEntry];
+        });
+
+        const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          action: 'toggleRsvp',
+          rsvp: {
+            email: cleanEmail,
+            userId,
+            name: targetUser.name || cleanEmail,
+            sessionId: ses.id,
+            sessionTitle: ses.title,
+            status: 'confirmed',
+            remove: false
+          }
+        });
+
+        if (res.ok) {
+          showToast(
+            conflictingSessions.length > 0
+              ? `Moved ${targetUser.name || cleanEmail} into "${ses.title}" and synced to Google Sheets!`
+              : `Added ${targetUser.name || cleanEmail} to "${ses.title}" and synced to Google Sheets!`
+          );
+          return true;
+        }
+
+        showToast(
+          `Updated locally, but Google Sheets sync failed (${res.error}).`,
+          'warning'
+        );
+        return true;
+      };
+
+      const handleAdminRemoveAttendeeFromSession = async (attendeeOrRsvp, sessionId) => {
+        if (!attendeeOrRsvp || !sessionId) return false;
+        const rawEmail = normalizeEmail(attendeeOrRsvp.email);
+        const rawUserId = attendeeOrRsvp.userId || attendeeOrRsvp.id || '';
+        const matchedUser = users.find(
+          (u) =>
+            (rawEmail && normalizeEmail(u.email) === rawEmail) ||
+            (rawUserId && u.id === rawUserId)
+        );
+        const cleanEmail = rawEmail || normalizeEmail(matchedUser?.email);
+        const userId = rawUserId || matchedUser?.id || '';
+        const displayName = attendeeOrRsvp.name || matchedUser?.name || cleanEmail || userId;
+        const ses = sessions.find((s) => s.id === sessionId);
+
+        setRsvps((prev) =>
+          prev.filter((r) => {
+            if (r.sessionId !== sessionId) return true;
+            const matchesEmail = cleanEmail && normalizeEmail(r.email) === cleanEmail;
+            const matchesId = userId && r.userId === userId;
+            return !(matchesEmail || matchesId);
+          })
+        );
+
+        const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
+          action: 'toggleRsvp',
+          rsvp: {
+            email: cleanEmail,
+            userId,
+            sessionId,
+            remove: true
+          }
+        });
+
+        showToast(
+          res.ok
+            ? `Removed ${displayName} from "${ses?.title || sessionId}" & synced to Google Sheets.`
+            : `Removed locally (Google Sheets sync error: ${res.error}).`,
+          res.ok ? 'info' : 'warning'
+        );
+        return res.ok;
+      };
+
       const handleSaveSessionsToSheet = async (nextSessions) => {
         setSessions(nextSessions);
         const rows = nextSessions.map((s) => [
@@ -3506,6 +3661,8 @@ function doPost(e) {
                   onAdminAddUser={handleAdminAddUser}
                   onAdminToggleUserRole={handleAdminToggleUserRole}
                   onAdminDeleteUser={handleAdminDeleteUser}
+                  onAdminAssignAttendeeToSession={handleAdminAssignAttendeeToSession}
+                  onAdminRemoveAttendeeFromSession={handleAdminRemoveAttendeeFromSession}
                   onSaveSessionsToSheet={handleSaveSessionsToSheet}
                   onSaveBrandingAndGuide={handleSaveBrandingAndGuide}
                   onOpenRoomCodeSheet={(s) => setRoomCodeSheetSession(s)}
@@ -5177,6 +5334,8 @@ function doPost(e) {
       onAdminAddUser,
       onAdminToggleUserRole,
       onAdminDeleteUser,
+      onAdminAssignAttendeeToSession,
+      onAdminRemoveAttendeeFromSession,
       onSaveSessionsToSheet,
       onSaveBrandingAndGuide,
       onOpenRoomCodeSheet,
@@ -5185,6 +5344,12 @@ function doPost(e) {
     }) {
       const [newUser, setNewUser] = useState({ name: '', email: '', district: 'Copper Country ISD', role: 'attendee' });
       const [savingUser, setSavingUser] = useState(false);
+      const [assignUserEmail, setAssignUserEmail] = useState(() => users[0]?.email || '');
+      const [assignSessionId, setAssignSessionId] = useState(() => sessions[0]?.id || '');
+      const [replaceOverlapOnAssign, setReplaceOverlapOnAssign] = useState(false);
+      const [savingAssignment, setSavingAssignment] = useState(false);
+      const [sessionQuickAdd, setSessionQuickAdd] = useState({});
+      const [userQuickAdd, setUserQuickAdd] = useState({});
       const [uploadingMap, setUploadingMap] = useState(false);
       const [savingGuide, setSavingGuide] = useState(false);
       const [rosterSearch, setRosterSearch] = useState('');
@@ -5211,6 +5376,18 @@ function doPost(e) {
       useEffect(() => {
         setFallbackDraft(Boolean(allowUnverifiedFallback));
       }, [allowUnverifiedFallback]);
+
+      useEffect(() => {
+        if (users.length > 0 && !users.some((u) => normalizeEmail(u.email) === normalizeEmail(assignUserEmail))) {
+          setAssignUserEmail(users[0].email);
+        }
+      }, [users, assignUserEmail]);
+
+      useEffect(() => {
+        if (sessions.length > 0 && !sessions.some((s) => s.id === assignSessionId)) {
+          setAssignSessionId(sessions[0].id);
+        }
+      }, [sessions, assignSessionId]);
 
       const filteredUsers = useMemo(() => {
         const q = rosterSearch.trim().toLowerCase();
@@ -5510,36 +5687,100 @@ function doPost(e) {
                           <td className="p-3.5 uppercase font-extrabold text-amber-300">{u.role}</td>
                           <td className="p-3.5">{u.district}</td>
                           <td className="p-3.5">
-                            {userRsvps.length === 0 ? (
-                              <span className="text-slate-400">None yet</span>
-                            ) : (
-                              <div className="space-y-1">
-                                <div className="text-[11px] font-extrabold text-emerald-300">
-                                  {userRsvps.length} Session{userRsvps.length === 1 ? '' : 's'}
-                                  {userCheckins.length > 0 ? ` • ${userCheckins.length} Checked In` : ''}
-                                </div>
-                                <div className="flex flex-wrap gap-1">
-                                  {userSessions.length > 0
-                                    ? userSessions.map((ses) => (
-                                        <span
-                                          key={ses.id}
-                                          className="px-2 py-0.5 rounded bg-slate-950 border border-sky-200/20 text-[11px] text-slate-200"
-                                          title={`${ses.timeSlot} • ${ses.room}`}
-                                        >
-                                          {ses.title.length > 34 ? `${ses.title.slice(0, 34)}…` : ses.title}
-                                        </span>
-                                      ))
-                                    : userRsvps.map((r) => (
+                            <div className="space-y-2">
+                              {userRsvps.length === 0 ? (
+                                <span className="text-slate-400 block">None yet</span>
+                              ) : (
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-extrabold text-emerald-300">
+                                    {userRsvps.length} Session{userRsvps.length === 1 ? '' : 's'}
+                                    {userCheckins.length > 0 ? ` • ${userCheckins.length} Checked In` : ''}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {userRsvps.map((r) => {
+                                      const ses = sessions.find((s) => s.id === r.sessionId);
+                                      const label = ses
+                                        ? ses.title.length > 32
+                                          ? `${ses.title.slice(0, 32)}…`
+                                          : ses.title
+                                        : r.sessionId;
+                                      return (
                                         <span
                                           key={r.sessionId}
-                                          className="px-2 py-0.5 rounded bg-slate-950 border border-sky-200/20 text-[11px] text-slate-300 font-mono"
+                                          className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-slate-950 border border-sky-200/20 text-[11px] text-slate-200"
+                                          title={ses ? `${ses.title} (${ses.timeSlot} • ${ses.room})` : r.sessionId}
                                         >
-                                          {r.sessionId}
+                                          <span>{label}</span>
+                                          <button
+                                            type="button"
+                                            disabled={savingAssignment}
+                                            onClick={async () => {
+                                              setSavingAssignment(true);
+                                              await onAdminRemoveAttendeeFromSession(
+                                                { email: u.email, userId: u.id, name: u.name },
+                                                r.sessionId
+                                              );
+                                              setSavingAssignment(false);
+                                            }}
+                                            title={`Remove ${u.name} from ${ses?.title || r.sessionId}`}
+                                            aria-label={`Remove ${u.name} from ${ses?.title || r.sessionId}`}
+                                            className="px-1 rounded text-rose-300 hover:bg-rose-500/25 hover:text-rose-100 font-black disabled:opacity-50"
+                                          >
+                                            ✕
+                                          </button>
                                         </span>
-                                      ))}
+                                      );
+                                    })}
+                                  </div>
                                 </div>
-                              </div>
-                            )}
+                              )}
+
+                              {/* Inline Quick-Add Session for This Attendee */}
+                              {(() => {
+                                const availableSessions = sessions.filter(
+                                  (s) => !userRsvps.some((r) => r.sessionId === s.id)
+                                );
+                                if (availableSessions.length === 0) return null;
+                                const selectedSesId = userQuickAdd[uEmail] || '';
+                                return (
+                                  <div className="flex items-center gap-1.5 pt-0.5">
+                                    <select
+                                      value={selectedSesId}
+                                      onChange={(e) =>
+                                        setUserQuickAdd((prev) => ({ ...prev, [uEmail]: e.target.value }))
+                                      }
+                                      className="max-w-[210px] px-2 py-1 rounded-lg bg-slate-950 border border-sky-200/25 text-[11px] text-slate-200"
+                                    >
+                                      <option value="">+ Assign session...</option>
+                                      {availableSessions.map((s) => (
+                                        <option key={s.id} value={s.id}>
+                                          [{s.timeSlot.split('-')[0].trim()}] {s.title}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {selectedSesId && (
+                                      <button
+                                        type="button"
+                                        disabled={savingAssignment}
+                                        onClick={async () => {
+                                          setSavingAssignment(true);
+                                          const ok = await onAdminAssignAttendeeToSession(u, selectedSesId, {
+                                            replaceConflicting: false
+                                          });
+                                          if (ok) {
+                                            setUserQuickAdd((prev) => ({ ...prev, [uEmail]: '' }));
+                                          }
+                                          setSavingAssignment(false);
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-black disabled:opacity-50"
+                                      >
+                                        Add
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+                            </div>
                           </td>
                           <td className="p-3.5 text-right space-x-2">
                             {!seeded && (
@@ -5570,6 +5811,83 @@ function doPost(e) {
 
           {adminTab === 'sessions' && (
             <div className="space-y-4 text-xs">
+              {/* Manually Assign Attendee to Session Panel */}
+              <div className="rounded-2xl bg-[#101e42] border border-teal-300/35 p-5 space-y-3 shadow-lg">
+                <div>
+                  <h3 className="text-sm font-black text-teal-300">
+                    Manually Assign Attendee to a Session (Syncs to Session_RSVPs)
+                  </h3>
+                  <p className="text-slate-300 mt-0.5">
+                    Pick any registered attendee and enroll them in a session, or click <strong>✕</strong> next to any attendee below to remove them.
+                  </p>
+                </div>
+
+                <div className="grid sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-5">
+                    <label className="font-bold block mb-1 text-slate-200">Select Attendee</label>
+                    <select
+                      value={assignUserEmail}
+                      onChange={(e) => setAssignUserEmail(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    >
+                      {users.map((u) => (
+                        <option key={u.email} value={u.email}>
+                          {u.name} — {u.email} ({u.district})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label className="font-bold block mb-1 text-slate-200">Select Target Session</label>
+                    <select
+                      value={assignSessionId}
+                      onChange={(e) => setAssignSessionId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-sky-200/25 text-white"
+                    >
+                      {sessions.map((s) => {
+                        const count = rsvps.filter((r) => r.sessionId === s.id).length;
+                        return (
+                          <option key={s.id} value={s.id}>
+                            [{s.timeSlot}] {s.title} ({count}/{s.capacity})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <button
+                      type="button"
+                      disabled={savingAssignment || !assignUserEmail || !assignSessionId}
+                      onClick={async () => {
+                        const target = users.find(
+                          (u) => normalizeEmail(u.email) === normalizeEmail(assignUserEmail)
+                        );
+                        if (!target) return;
+                        setSavingAssignment(true);
+                        await onAdminAssignAttendeeToSession(target, assignSessionId, {
+                          replaceConflicting: replaceOverlapOnAssign
+                        });
+                        setSavingAssignment(false);
+                      }}
+                      className="w-full px-3.5 py-2 rounded-xl bg-teal-300 hover:bg-teal-200 text-slate-950 font-black disabled:opacity-50"
+                    >
+                      {savingAssignment ? 'Saving...' : '+ Assign'}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-slate-300 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={replaceOverlapOnAssign}
+                    onChange={(e) => setReplaceOverlapOnAssign(e.target.checked)}
+                  />
+                  Automatically replace any overlapping session the attendee already has during this time slot
+                </label>
+              </div>
+
               <form onSubmit={submitAddSession} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-5 space-y-3">
                 <h3 className="text-sm font-black text-amber-300">Add Breakout Session (Syncs to Sessions_Agenda)</h3>
                 <div className="grid sm:grid-cols-3 gap-2.5">
@@ -5642,6 +5960,15 @@ function doPost(e) {
                 {sessions.map((s) => {
                   const sesRsvps = rsvps.filter((r) => r.sessionId === s.id);
                   const sesCheckins = checkins.filter((c) => c.sessionId === s.id);
+                  const unassignedUsers = users.filter(
+                    (u) =>
+                      !sesRsvps.some(
+                        (r) =>
+                          normalizeEmail(r.email) === normalizeEmail(u.email) ||
+                          (u.id && r.userId === u.id)
+                      )
+                  );
+                  const quickSelectedEmail = sessionQuickAdd[s.id] || '';
                   return (
                     <div key={s.id} className="rounded-2xl bg-[#101e42] border border-sky-200/20 p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5676,11 +6003,59 @@ function doPost(e) {
                         </div>
                       </div>
 
-                      {sesRsvps.length > 0 && (
-                        <div className="pt-2.5 border-t border-sky-200/15 space-y-1.5">
+                      <div className="pt-2.5 border-t border-sky-200/15 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
                             Registered Attendees ({sesRsvps.length})
                           </div>
+
+                          {/* Quick inline add attendee directly into this session */}
+                          {unassignedUsers.length > 0 && (
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                value={quickSelectedEmail}
+                                onChange={(e) =>
+                                  setSessionQuickAdd((prev) => ({ ...prev, [s.id]: e.target.value }))
+                                }
+                                className="max-w-[230px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-sky-200/25 text-[11px] text-white"
+                              >
+                                <option value="">+ Add attendee to this session...</option>
+                                {unassignedUsers.map((u) => (
+                                  <option key={u.email} value={u.email}>
+                                    {u.name} ({u.email})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={savingAssignment || !quickSelectedEmail}
+                                onClick={async () => {
+                                  const target = users.find(
+                                    (u) => normalizeEmail(u.email) === normalizeEmail(quickSelectedEmail)
+                                  );
+                                  if (!target) return;
+                                  setSavingAssignment(true);
+                                  const ok = await onAdminAssignAttendeeToSession(target, s.id, {
+                                    replaceConflicting: replaceOverlapOnAssign
+                                  });
+                                  if (ok) {
+                                    setSessionQuickAdd((prev) => ({ ...prev, [s.id]: '' }));
+                                  }
+                                  setSavingAssignment(false);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-black disabled:opacity-40"
+                              >
+                                Add
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {sesRsvps.length === 0 ? (
+                          <div className="text-[11px] text-slate-400">
+                            No attendees registered for this session yet.
+                          </div>
+                        ) : (
                           <div className="flex flex-wrap gap-1.5">
                             {sesRsvps.map((r) => {
                               const matchedUser = users.find(
@@ -5694,15 +6069,36 @@ function doPost(e) {
                               return (
                                 <span
                                   key={`${r.email || r.userId}-${s.id}`}
-                                  className="px-2.5 py-1 rounded-lg bg-[#091229] border border-sky-200/20 text-[11px] text-slate-200 font-semibold"
+                                  className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-[#091229] border border-sky-200/20 text-[11px] text-slate-200 font-semibold"
                                 >
-                                  {label}
+                                  <span>{label}</span>
+                                  <button
+                                    type="button"
+                                    disabled={savingAssignment}
+                                    onClick={async () => {
+                                      setSavingAssignment(true);
+                                      await onAdminRemoveAttendeeFromSession(
+                                        {
+                                          email: r.email || matchedUser?.email || '',
+                                          userId: r.userId || matchedUser?.id || '',
+                                          name: matchedUser?.name || r.email || r.userId
+                                        },
+                                        s.id
+                                      );
+                                      setSavingAssignment(false);
+                                    }}
+                                    title={`Remove ${label} from ${s.title}`}
+                                    aria-label={`Remove ${label} from ${s.title}`}
+                                    className="px-1 rounded text-rose-300 hover:bg-rose-500/25 hover:text-rose-100 font-black disabled:opacity-50"
+                                  >
+                                    ✕
+                                  </button>
                                 </span>
                               );
                             })}
                           </div>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
                   );
                 })}
