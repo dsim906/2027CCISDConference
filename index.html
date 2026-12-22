@@ -89,22 +89,26 @@
         .trim();
     }
 
-    /**
-     * Safely decodes a Google Identity Services JWT credential payload (UTF-8 safe).
-     */
-    function decodeGoogleJwt(token) {
-      const base64Url = String(token || '').split('.')[1];
-      if (!base64Url) throw new Error('Invalid Google ID token.');
-      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-      const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-      const binary = atob(padded);
-      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-      return JSON.parse(new TextDecoder().decode(bytes));
-    }
-
     function isAdminRoleValue(value) {
       const r = cleanText(value).toLowerCase();
       return r === 'admin' || r === 'administrator' || r === 'co-admin' || r === 'superadmin';
+    }
+
+    /**
+     * Safely decodes a Google Identity Services JWT credential payload (UTF-8 aware).
+     */
+    function decodeGoogleJwt(token) {
+      const parts = String(token || '').split('.');
+      if (parts.length < 2) {
+        throw new Error('Invalid Google ID token.');
+      }
+      const base64Url = parts[1];
+      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+      const binary = atob(padded);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      const jsonStr = new TextDecoder().decode(bytes);
+      return JSON.parse(jsonStr);
     }
 
     function locateEmailInRosterRow(row) {
@@ -219,68 +223,6 @@
     }
 
     /**
-     * Splits branding, eventGuide, authSettings (OAuth Client ID), and large mapDataUrl
-     * payloads into <=40,000-char chunks for Google Sheets App_State_JSON
-     * (respecting the 50k-char per-cell limit).
-     */
-    function serializeAppStateRows(brandingObj, eventGuideObj, authSettingsObj = null) {
-      const now = new Date().toISOString();
-      const { mapDataUrl = '', ...guideMeta } = eventGuideObj || {};
-      const chunkSize = 40000;
-      const chunks = [];
-      for (let i = 0; i < mapDataUrl.length; i += chunkSize) {
-        chunks.push(mapDataUrl.slice(i, i + chunkSize));
-      }
-      const rows = [
-        ['branding', JSON.stringify(brandingObj || {}), now],
-        ['eventGuide_meta', JSON.stringify({ ...guideMeta, mapChunkCount: chunks.length }), now]
-      ];
-      if (authSettingsObj && typeof authSettingsObj === 'object') {
-        rows.push(['authSettings', JSON.stringify(authSettingsObj), now]);
-      }
-      chunks.forEach((chunk, idx) => {
-        rows.push([`eventGuide_map_chunk_${idx}`, chunk, now]);
-      });
-      return rows;
-    }
-
-    function parseAppStateRows(rows) {
-      if (!Array.isArray(rows) || rows.length === 0) return null;
-      const map = new Map();
-      rows.forEach((r) => {
-        if (Array.isArray(r) && r[0]) {
-          map.set(String(r[0]).trim(), String(r[1] ?? ''));
-        }
-      });
-      let parsedBranding = null;
-      let parsedGuide = null;
-      let parsedAuthSettings = null;
-      if (map.has('branding')) {
-        try {
-          parsedBranding = JSON.parse(map.get('branding'));
-        } catch (_) {}
-      }
-      if (map.has('eventGuide_meta')) {
-        try {
-          const meta = JSON.parse(map.get('eventGuide_meta'));
-          const count = Number(meta?.mapChunkCount || 0);
-          let mapDataUrl = '';
-          for (let i = 0; i < count; i += 1) {
-            mapDataUrl += map.get(`eventGuide_map_chunk_${i}`) || '';
-          }
-          const { mapChunkCount, ...restMeta } = meta || {};
-          parsedGuide = { ...restMeta, mapDataUrl };
-        } catch (_) {}
-      }
-      if (map.has('authSettings')) {
-        try {
-          parsedAuthSettings = JSON.parse(map.get('authSettings'));
-        } catch (_) {}
-      }
-      return { branding: parsedBranding, eventGuide: parsedGuide, authSettings: parsedAuthSettings };
-    }
-
-    /**
      * Converts either an array row or an object row from Users_Roster into a standard array,
      * and returns null for header rows.
      */
@@ -330,7 +272,6 @@
         return null;
       }
 
-      // 1. Extract email (prefer col B, fallback to composite key col A or any email cell)
       let email = normalizeEmail(arr[1]);
       if (!email || !email.includes('@')) {
         const col0 = cleanText(arr[0]);
@@ -348,7 +289,6 @@
         }
       }
 
-      // 2. Extract sessionId (match known session IDs first, then composite key, then session title)
       const sessionIdSet = new Set(sessionsList.map((s) => String(s.id).trim()));
       let sessionId = '';
       const priorityCells = [arr[4], arr[8], cleanText(arr[0]).includes('::') ? cleanText(arr[0]).split('::')[1] : '', ...arr];
@@ -375,7 +315,6 @@
         if (fallbackId && !fallbackId.includes('@')) sessionId = fallbackId;
       }
 
-      // 3. Extract userId and status
       const rawUserId = cleanText(arr[2]);
       const userId = rawUserId && !rawUserId.includes('@') ? rawUserId : '';
       const rawStatus = cleanText(arr[6]).toLowerCase();
@@ -813,6 +752,71 @@
       if (eventGuide?.mapExternalUrl) {
         window.open(eventGuide.mapExternalUrl, '_blank', 'noopener,noreferrer');
       }
+    }
+
+    /**
+     * Splits branding, eventGuide, authSettings, and large mapDataUrl payloads into <=40,000-char
+     * chunks for Google Sheets App_State_JSON (respecting the 50k-char per-cell limit).
+     */
+    function serializeAppStateRows(brandingObj, eventGuideObj, authSettingsObj = null) {
+      const now = new Date().toISOString();
+      const { mapDataUrl = '', ...guideMeta } = eventGuideObj || {};
+      const chunkSize = 40000;
+      const chunks = [];
+      for (let i = 0; i < mapDataUrl.length; i += chunkSize) {
+        chunks.push(mapDataUrl.slice(i, i + chunkSize));
+      }
+      const rows = [
+        ['branding', JSON.stringify(brandingObj || {}), now],
+        ['eventGuide_meta', JSON.stringify({ ...guideMeta, mapChunkCount: chunks.length }), now]
+      ];
+      if (authSettingsObj && typeof authSettingsObj === 'object') {
+        rows.push(['authSettings', JSON.stringify(authSettingsObj), now]);
+      }
+      chunks.forEach((chunk, idx) => {
+        rows.push([`eventGuide_map_chunk_${idx}`, chunk, now]);
+      });
+      return rows;
+    }
+
+    function parseAppStateRows(rows) {
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      const map = new Map();
+      rows.forEach((r) => {
+        if (Array.isArray(r) && r[0]) {
+          map.set(String(r[0]).trim(), String(r[1] ?? ''));
+        }
+      });
+      let parsedBranding = null;
+      let parsedGuide = null;
+      let parsedAuthSettings = null;
+      if (map.has('branding')) {
+        try {
+          parsedBranding = JSON.parse(map.get('branding'));
+        } catch (_) {}
+      }
+      if (map.has('eventGuide_meta')) {
+        try {
+          const meta = JSON.parse(map.get('eventGuide_meta'));
+          const count = Number(meta?.mapChunkCount || 0);
+          let mapDataUrl = '';
+          for (let i = 0; i < count; i += 1) {
+            mapDataUrl += map.get(`eventGuide_map_chunk_${i}`) || '';
+          }
+          const { mapChunkCount, ...restMeta } = meta || {};
+          parsedGuide = { ...restMeta, mapDataUrl };
+        } catch (_) {}
+      }
+      if (map.has('authSettings')) {
+        try {
+          parsedAuthSettings = JSON.parse(map.get('authSettings'));
+        } catch (_) {}
+      }
+      return {
+        branding: parsedBranding,
+        eventGuide: parsedGuide,
+        authSettings: parsedAuthSettings
+      };
     }
 
     function EventGuideMapCard({ eventGuide }) {
@@ -1783,6 +1787,43 @@ function doPost(e) {
       return { start: to24(match[1], match[2], match[3]), end: to24(match[4], match[5], match[6]) };
     }
 
+    /**
+     * Parses a session timeSlot string (e.g. "10:00 AM - 11:15 AM" or "10:00 - 11:15 AM")
+     * into start/end minutes from midnight for accurate overlap detection.
+     */
+    function parseSlotRangeMinutes(timeSlot) {
+      const match = String(timeSlot || '').match(
+        /(\d{1,2}):(\d{2})\s*(AM|PM)?\s*[-–—]\s*(\d{1,2}):(\d{2})\s*(AM|PM)/i
+      );
+      if (!match) return null;
+      const endPeriod = match[6].toUpperCase();
+      const startPeriod = (match[3] || endPeriod).toUpperCase();
+      const toMins = (h, m, ap) => {
+        let hr = Number(h) % 12;
+        if (ap === 'PM') hr += 12;
+        return hr * 60 + Number(m);
+      };
+      const start = toMins(match[1], match[2], startPeriod);
+      const end = toMins(match[4], match[5], endPeriod);
+      return end > start ? { start, end } : null;
+    }
+
+    /**
+     * Returns true if two session time slots match or overlap in time.
+     */
+    function doTimeSlotsOverlap(slotA, slotB) {
+      const normA = cleanText(slotA).toLowerCase().replace(/\s+/g, ' ');
+      const normB = cleanText(slotB).toLowerCase().replace(/\s+/g, ' ');
+      if (!normA || !normB) return false;
+      if (normA === normB) return true;
+      const rangeA = parseSlotRangeMinutes(slotA);
+      const rangeB = parseSlotRangeMinutes(slotB);
+      if (rangeA && rangeB) {
+        return rangeA.start < rangeB.end && rangeB.start < rangeA.end;
+      }
+      return false;
+    }
+
     function downloadScheduleIcs(attendee, mySessions) {
       const lines = [
         'BEGIN:VCALENDAR',
@@ -1861,6 +1902,7 @@ function doPost(e) {
       const [selectedTrack, setSelectedTrack] = useState('ALL');
       const [activeSessionDetail, setActiveSessionDetail] = useState(null);
       const [roomCodeSheetSession, setRoomCodeSheetSession] = useState(null);
+      const [timeConflictModal, setTimeConflictModal] = useState(null);
       const [adaLargeText, setAdaLargeText] = useState(false);
       const [adaHighContrast, setAdaHighContrast] = useState(false);
       const [toast, setToast] = useState(null);
@@ -2434,6 +2476,26 @@ function doPost(e) {
             res.ok ? 'info' : 'warning'
           );
         } else {
+          // Prevent registering for two sessions during the same or overlapping time slot
+          const userSessionIds = new Set(
+            rsvps
+              .filter((r) => normalizeEmail(r.email) === email || r.userId === currentAttendee.id)
+              .map((r) => r.sessionId)
+          );
+          const conflictingSession = sessions.find(
+            (other) =>
+              other.id !== ses.id &&
+              userSessionIds.has(other.id) &&
+              doTimeSlotsOverlap(other.timeSlot, ses.timeSlot)
+          );
+          if (conflictingSession) {
+            setTimeConflictModal({
+              requestedSession: ses,
+              conflictingSession
+            });
+            return;
+          }
+
           const entry = { email, userId: currentAttendee.id, sessionId, status: 'confirmed' };
           setRsvps((prev) => [...prev, entry]);
           const res = await sendAtomicSheetTransaction(sheetsWebAppUrl, {
@@ -2494,7 +2556,18 @@ function doPost(e) {
           method: 'Typed Session Code'
         };
         setCheckins((prev) => [chk, ...prev]);
-        if (!rsvps.some((r) => (normalizeEmail(r.email) === email || r.userId === currentAttendee.id) && r.sessionId === sessionId)) {
+        const checkedInUserSessionIds = new Set(
+          rsvps
+            .filter((r) => normalizeEmail(r.email) === email || r.userId === currentAttendee.id)
+            .map((r) => r.sessionId)
+        );
+        const hasSlotConflict = sessions.some(
+          (other) =>
+            other.id !== sessionId &&
+            checkedInUserSessionIds.has(other.id) &&
+            doTimeSlotsOverlap(other.timeSlot, ses.timeSlot)
+        );
+        if (!checkedInUserSessionIds.has(sessionId) && !hasSlotConflict) {
           setRsvps((prev) => [...prev, { email, userId: currentAttendee.id, sessionId, status: 'confirmed' }]);
         }
         await sendAtomicSheetTransaction(sheetsWebAppUrl, { action: 'addCheckIn', checkin: chk });
@@ -3212,6 +3285,15 @@ function doPost(e) {
                       {filteredSessions.map((ses) => {
                         const saved = myRsvps.some((r) => r.sessionId === ses.id);
                         const checkedIn = myCheckins.some((c) => c.sessionId === ses.id);
+                        const conflictingSession =
+                          !saved && currentAttendee
+                            ? sessions.find(
+                                (other) =>
+                                  other.id !== ses.id &&
+                                  myRsvps.some((r) => r.sessionId === other.id) &&
+                                  doTimeSlotsOverlap(other.timeSlot, ses.timeSlot)
+                              )
+                            : null;
                         const reservedCount = rsvps.filter((r) => r.sessionId === ses.id).length;
                         const seatsLeft = Math.max(0, Number(ses.capacity || 40) - reservedCount);
 
@@ -3261,6 +3343,11 @@ function doPost(e) {
                                   {seatsLeft > 0 ? `${seatsLeft} of ${ses.capacity} open` : 'Full'}
                                 </span>
                               </div>
+                              {conflictingSession && (
+                                <div className="text-[11px] text-rose-300 font-bold">
+                                  Time conflict with “{conflictingSession.title}” ({conflictingSession.timeSlot})
+                                </div>
+                              )}
                               <div className="flex items-center justify-between gap-2">
                                 <button
                                   type="button"
@@ -3268,10 +3355,16 @@ function doPost(e) {
                                   className={`px-3.5 py-2 rounded-xl font-extrabold transition ${
                                     saved
                                       ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                                      : conflictingSession
+                                      ? 'bg-slate-800 hover:bg-slate-700 text-rose-200 border border-rose-400/40'
                                       : 'bg-emerald-400 hover:bg-emerald-300 text-slate-950'
                                   }`}
                                 >
-                                  {saved ? 'Remove from Schedule' : '+ Add to My Schedule'}
+                                  {saved
+                                    ? 'Remove from Schedule'
+                                    : conflictingSession
+                                    ? 'Time Slot Conflict'
+                                    : '+ Add to My Schedule'}
                                 </button>
                                 <button
                                   type="button"
@@ -3500,6 +3593,7 @@ function doPost(e) {
           {activeSessionDetail && (
             <SessionDetailModal
               session={sessions.find((s) => s.id === activeSessionDetail.id) || activeSessionDetail}
+              allSessions={sessions}
               currentAttendee={currentAttendee}
               isAdmin={Boolean(currentAdmin)}
               myRsvps={myRsvps}
@@ -3519,6 +3613,111 @@ function doPost(e) {
               onClose={() => setRoomCodeSheetSession(null)}
             />
           )}
+
+          {/* Time Slot Conflict Error Dialog Box */}
+          {timeConflictModal && (
+            <TimeConflictErrorModal
+              requestedSession={timeConflictModal.requestedSession}
+              conflictingSession={timeConflictModal.conflictingSession}
+              onViewSchedule={() => {
+                setTimeConflictModal(null);
+                setActiveSessionDetail(null);
+                setActivePortal('attendee');
+                setAttendeeTab('my-schedule');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onClose={() => setTimeConflictModal(null)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    // =========================================================================
+    // SCHEDULE TIME CONFLICT ERROR DIALOG BOX
+    // =========================================================================
+    function TimeConflictErrorModal({
+      requestedSession,
+      conflictingSession,
+      onViewSchedule,
+      onClose
+    }) {
+      return (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="time-conflict-title"
+          aria-describedby="time-conflict-desc"
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border-2 border-rose-400/70 text-white rounded-3xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-rose-500/20 border border-rose-400/50 text-rose-300 flex items-center justify-center text-xl font-black shrink-0">
+                  !
+                </div>
+                <div>
+                  <div className="text-[11px] font-black uppercase tracking-wider text-rose-300">
+                    Registration Error
+                  </div>
+                  <h3 id="time-conflict-title" className="text-lg font-black text-white">
+                    Schedule Time Conflict
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close time conflict dialog"
+                className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-300"
+              >
+                ✕
+              </button>
+            </div>
+
+            <p id="time-conflict-desc" className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+              You cannot register for two sessions during the same time slot. Please remove your existing session first if you would like to switch.
+            </p>
+
+            <div className="space-y-2.5 text-xs">
+              <div className="rounded-2xl bg-emerald-950/60 border border-emerald-400/40 p-3.5 space-y-1">
+                <div className="text-[11px] font-black uppercase tracking-wider text-emerald-300">
+                  Already on Your Schedule
+                </div>
+                <div className="font-extrabold text-sm text-white">{conflictingSession.title}</div>
+                <div className="text-slate-300 font-semibold">
+                  {conflictingSession.timeSlot} • {conflictingSession.room}
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-rose-950/50 border border-rose-400/40 p-3.5 space-y-1">
+                <div className="text-[11px] font-black uppercase tracking-wider text-rose-300">
+                  Unable to Add (Overlapping Time)
+                </div>
+                <div className="font-extrabold text-sm text-white">{requestedSession.title}</div>
+                <div className="text-slate-300 font-semibold">
+                  {requestedSession.timeSlot} • {requestedSession.room}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={onViewSchedule}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-sky-200/30 text-white text-xs font-extrabold"
+              >
+                Go to My Schedule
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-5 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs font-black shadow-lg"
+              >
+                OK, Got It
+              </button>
+            </div>
+          </div>
         </div>
       );
     }
@@ -4444,9 +4643,9 @@ function doPost(e) {
                 {filteredExploreSessions.map((ses) => {
                   const saved = mySessionIds.has(ses.id);
                   const checkedIn = myCheckins.some((c) => c.sessionId === ses.id);
-                  const overlaps =
-                    !saved &&
-                    myScheduledSessions.some((other) => other.timeSlot === ses.timeSlot);
+                  const conflictingSession = !saved
+                    ? myScheduledSessions.find((other) => doTimeSlotsOverlap(other.timeSlot, ses.timeSlot))
+                    : null;
 
                   return (
                     <div
@@ -4476,9 +4675,9 @@ function doPost(e) {
                             <span className="text-emerald-300 font-extrabold">✓ Checked In</span>
                           )}
                         </div>
-                        {overlaps && (
-                          <div className="text-[11px] text-amber-300 font-semibold">
-                            Note: You already have a session saved during {ses.timeSlot}.
+                        {conflictingSession && (
+                          <div className="text-[11px] text-rose-300 font-bold">
+                            Time conflict with “{conflictingSession.title}” ({conflictingSession.timeSlot}). Remove it first to switch.
                           </div>
                         )}
                         <div className="flex items-center justify-between gap-2">
@@ -4488,10 +4687,16 @@ function doPost(e) {
                             className={`px-4 py-2 rounded-xl font-extrabold ${
                               saved
                                 ? 'bg-rose-500/20 text-rose-200 border border-rose-400/30'
+                                : conflictingSession
+                                ? 'bg-slate-800 text-rose-200 border border-rose-400/40 hover:bg-slate-700'
                                 : 'bg-emerald-400 text-slate-950'
                             }`}
                           >
-                            {saved ? '✓ On My Schedule (Remove)' : '+ Add to My Schedule'}
+                            {saved
+                              ? '✓ On My Schedule (Remove)'
+                              : conflictingSession
+                              ? 'Time Slot Conflict'
+                              : '+ Add to My Schedule'}
                           </button>
                           <button
                             type="button"
@@ -4741,6 +4946,7 @@ function doPost(e) {
     // =========================================================================
     function SessionDetailModal({
       session,
+      allSessions = [],
       currentAttendee,
       isAdmin,
       myRsvps,
@@ -4753,6 +4959,15 @@ function doPost(e) {
       const [modalCode, setModalCode] = useState('');
       const saved = myRsvps.some((r) => r.sessionId === session.id);
       const checkedIn = myCheckins.some((c) => c.sessionId === session.id);
+      const conflictingSession =
+        !saved && currentAttendee
+          ? allSessions.find(
+              (other) =>
+                other.id !== session.id &&
+                myRsvps.some((r) => r.sessionId === other.id) &&
+                doTimeSlotsOverlap(other.timeSlot, session.timeSlot)
+            )
+          : null;
 
       return (
         <div
@@ -4781,6 +4996,12 @@ function doPost(e) {
               <p className="text-slate-200 leading-relaxed pt-1">{session.description}</p>
             </div>
 
+            {conflictingSession && (
+              <div className="p-3 rounded-2xl bg-rose-950/60 border border-rose-400/50 text-xs text-rose-200 font-bold">
+                Schedule Conflict: You are already registered for “{conflictingSession.title}” during {conflictingSession.timeSlot}. Remove it from your schedule first to switch.
+              </div>
+            )}
+
             <div className="pt-2 border-t border-sky-200/15 flex flex-wrap items-center justify-between gap-3 text-xs">
               <button
                 type="button"
@@ -4788,10 +5009,16 @@ function doPost(e) {
                 className={`px-4 py-2.5 rounded-xl font-extrabold ${
                   saved
                     ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                    : conflictingSession
+                    ? 'bg-slate-800 hover:bg-slate-700 text-rose-200 border border-rose-400/40'
                     : 'bg-emerald-400 text-slate-950'
                 }`}
               >
-                {saved ? 'Remove from My Schedule' : '+ Add to My Schedule'}
+                {saved
+                  ? 'Remove from My Schedule'
+                  : conflictingSession
+                  ? 'Time Slot Conflict'
+                  : '+ Add to My Schedule'}
               </button>
 
               {checkedIn ? (
